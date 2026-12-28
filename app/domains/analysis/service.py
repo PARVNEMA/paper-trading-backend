@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from app.core.config import get_settings
 from app.domains.analysis.crud import snapshot_crud
-from app.domains.analysis.models import SnapshotAssetState, SnapshotNewsItem
+from app.domains.analysis.models import SnapshotAssetState
 from app.domains.analysis.schemas import (
     SnapshotAssetStateResponse,
     SnapshotDetailResponse,
@@ -20,7 +20,6 @@ from app.domains.market_data.crud import stock_crud
 from app.domains.market_data.indicators import calculate_indicators
 from app.domains.market_data.models import DataStatus, MarketSnapshot
 from app.domains.market_data.universe import all_seed_stocks
-from app.domains.news.crud import news_crud
 
 if TYPE_CHECKING:
     from datetime import date
@@ -35,15 +34,13 @@ def compute_snapshot_hash(
     trade_date: date,
     cutoff_utc: datetime,
     assets_payload: list[dict[str, Any]],
-    news_ids: list[str],
 ) -> str:
-    """Compute a deterministic SHA-256 digest over frozen market + news state."""
+    """Compute a deterministic SHA-256 digest over frozen market state."""
     canonical = {
         "universe_version": universe_version,
         "trade_date": trade_date.isoformat(),
         "cutoff_utc": cutoff_utc.astimezone(UTC).isoformat(),
         "assets": sorted(assets_payload, key=lambda a: str(a["symbol"])),
-        "news_ids": sorted(news_ids),
     }
     encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -60,10 +57,9 @@ class SnapshotBuilder:
         trade_date: date,
         cutoff_utc: datetime,
         symbols: list[str] | None = None,
-        lookback_hours: int = 72,
         candle_limit: int = 300,
     ) -> SnapshotDetailResponse:
-        """Freeze candles + indicators + news IDs at ``cutoff_utc`` (flushed, not committed).
+        """Freeze candles + indicators at ``cutoff_utc`` (flushed, not committed).
 
         If a snapshot already exists for ``(competition_id, trade_date, cutoff_utc)``,
         returns that immutable snapshot without overwriting it.
@@ -152,19 +148,6 @@ class SnapshotBuilder:
                 }
             )
 
-        # Fetch strictly point-in-time non-duplicate news items
-        news_items = await news_crud.list_as_of_for_snapshot(
-            db,
-            cutoff_utc=normalized_cutoff,
-            lookback_hours=lookback_hours,
-            symbols=None,
-        )
-        links_map = await news_crud.get_entity_links_map(db, [n.id for n in news_items])
-        news_ids_str = [str(n.id) for n in news_items]
-
-        if not news_items:
-            warnings.append("No news articles available within lookback window at cutoff_utc")
-
         if not target_symbols or fresh_count == 0:
             overall_status = DataStatus.PENDING_DATA.value
         elif pending_count > 0:
@@ -177,7 +160,6 @@ class SnapshotBuilder:
             trade_date=trade_date,
             cutoff_utc=normalized_cutoff,
             assets_payload=hash_assets_payload,
-            news_ids=news_ids_str,
         )
 
         snapshot = MarketSnapshot(
@@ -197,16 +179,6 @@ class SnapshotBuilder:
             asset.snapshot_id = snapshot.id
             db.add(asset)
 
-        for item in news_items:
-            linked_syms = sorted({lnk.symbol for lnk in links_map.get(item.id, [])})
-            db.add(
-                SnapshotNewsItem(
-                    snapshot_id=snapshot.id,
-                    news_item_id=item.id,
-                    linked_symbols_json=linked_syms,
-                )
-            )
-
         await db.flush()
         return await self.get_snapshot_detail(db, snapshot=snapshot)
 
@@ -217,7 +189,6 @@ class SnapshotBuilder:
         snapshot: MarketSnapshot,
     ) -> SnapshotDetailResponse:
         assets = await snapshot_crud.get_assets(db, snapshot.id)
-        news_ids = await snapshot_crud.get_news_ids(db, snapshot.id)
         return SnapshotDetailResponse(
             id=snapshot.id,
             competition_id=snapshot.competition_id,
@@ -229,9 +200,7 @@ class SnapshotBuilder:
             symbols_count=snapshot.symbols_count,
             data_warnings_json=snapshot.data_warnings_json,
             created_at=snapshot.created_at,
-            news_count=len(news_ids),
             assets=[SnapshotAssetStateResponse.model_validate(a) for a in assets],
-            news_ids=news_ids,
         )
 
 

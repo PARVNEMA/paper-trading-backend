@@ -15,7 +15,6 @@ from app.domains.analysis.controller import analysis_controller
 from app.domains.analysis.schemas import (
     SnapshotCreateRequest,
     SnapshotDetailResponse,
-    SnapshotNewsItemResponse,
     SnapshotResponse,
 )
 from app.models.user import User
@@ -31,7 +30,7 @@ ActiveUserDep = Annotated[User, Depends(get_current_active_user)]
     "",
     response_model=ApiResponse[SnapshotDetailResponse],
     status_code=status.HTTP_201_CREATED,
-    summary="Freeze a point-in-time snapshot of candles, indicators, and news IDs",
+    summary="Freeze a point-in-time snapshot of candles and indicators",
 )
 async def create_snapshot(
     payload: SnapshotCreateRequest,
@@ -71,31 +70,9 @@ async def list_snapshots(
     "/{snapshot_id}",
     response_model=ApiResponse[SnapshotDetailResponse],
     status_code=status.HTTP_200_OK,
-    summary="Get a frozen snapshot with asset states and pinned news IDs",
+    summary="Get a frozen snapshot with asset states",
 )
 async def get_snapshot(snapshot_id: UUID, db: DbSessionDep) -> ApiResponse[SnapshotDetailResponse]:
     """Return the exact immutable snapshot shared by Human and AI."""
     data = await analysis_controller.get_snapshot(db, snapshot_id=snapshot_id)
     return ApiResponse.ok(data)
-
-
-@router.get(
-    "/{snapshot_id}/news",
-    response_model=PaginatedApiResponse[SnapshotNewsItemResponse],
-    status_code=status.HTTP_200_OK,
-    summary="List pinned news articles inside a frozen snapshot",
-)
-async def list_snapshot_news(
-    snapshot_id: UUID,
-    db: DbSessionDep,
-    skip: Annotated[int, Query(ge=0)] = 0,
-    limit: Annotated[int, Query(ge=1, le=100)] = 50,
-) -> PaginatedApiResponse[SnapshotNewsItemResponse]:
-    """List immutable news items attached to ``snapshot_id``."""
-    items, total = await analysis_controller.list_snapshot_news(
-        db,
-        snapshot_id=snapshot_id,
-        skip=skip,
-        limit=limit,
-    )
-    return PaginatedApiResponse.ok(items, total=total, skip=skip, limit=limit)

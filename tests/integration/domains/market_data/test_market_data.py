@@ -283,3 +283,22 @@ async def test_market_live_stock_preview_does_not_persist(client: AsyncClient) -
 async def test_market_sync_unauthenticated_returns_401(client: AsyncClient) -> None:
     resp = await client.post("/api/v1/market/sync", json={})
     assert resp.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_market_stocks_search_includes_top_100_catalog(client: AsyncClient) -> None:
+    from app.domains.market_data.universe import NIFTY100_SEED
+
+    symbols = [s.symbol for s in NIFTY100_SEED]
+    assert len(symbols) == 100
+    assert len(set(symbols)) == 100
+
+    eternal_resp = await client.get("/api/v1/market/stocks?search=eternal")
+    assert eternal_resp.status_code == 200
+    eternal_items = eternal_resp.json()["data"]
+    assert any(item["symbol"] == "ETERNAL.NS" and item["is_tracked"] is False for item in eternal_items)
+
+    zomato_resp = await client.get("/api/v1/market/stocks?search=zomato")
+    assert zomato_resp.status_code == 200
+    zomato_items = zomato_resp.json()["data"]
+    assert any(item["symbol"] == "ETERNAL.NS" and item["company_name"] == "Eternal Limited" for item in zomato_items)

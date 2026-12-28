@@ -74,15 +74,19 @@ class Settings(BaseSettings):
     HUMAN_DEADLINE_MINUTE_IST: int = 0
     AI_PAUSED: bool = False
 
-    # ── News Ingestion & Snapshots (Phase 3) ─────────────────────────────
-    NEWS_FETCH_TIMEOUT_SECONDS: float = 10.0
-    NEWS_MAX_ITEMS_PER_FEED: int = 30
-    NEWS_DEDUP_SIMILARITY_THRESHOLD: float = 85.0
-    NEWS_DEFAULT_LOOKBACK_HOURS: int = 72
-    NEWS_RSS_FEEDS: list[str] = [
-        "https://news.google.com/rss/search?q=NIFTY+50+NSE+stocks&hl=en-IN&gl=IN&ceid=IN:en",
-        "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms",
-        "https://www.moneycontrol.com/rss/marketreports.xml",
+    # ── Web Search Tool for AI (Trusted Stock News Domains) ──────────────
+    WEB_SEARCH_ENABLED: bool = True
+    WEB_SEARCH_TIMEOUT_SECONDS: float = 20.0
+    WEB_SEARCH_MAX_RESULTS: int = 5
+    TRUSTED_NEWS_DOMAINS: list[str] = [
+        "economictimes.indiatimes.com",
+        "moneycontrol.com",
+        "livemint.com",
+        "business-standard.com",
+        "reuters.com",
+        "cnbctv18.com",
+        "ndtvprofit.com",
+        "nseindia.com",
     ]
 
     # ── LLM Router & Agents (Phase 4) ────────────────────────────────────

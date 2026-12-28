@@ -60,6 +60,8 @@ class TradingController:
             initial_date=active_clock.today_ist(),
         )
         await db.commit()
+        for p in portfolios:
+            await db.refresh(p)
         return PortfolioInitResponse(
             competition_id=comp.id,
             portfolios=[PortfolioResponse.model_validate(p) for p in portfolios],
@@ -279,6 +281,7 @@ class TradingController:
         order.status_reason = "Cancelled by user"
         db.add(order)
         await db.commit()
+        await db.refresh(order)
         return OrderResponse.model_validate(order)
 
     async def process_session(

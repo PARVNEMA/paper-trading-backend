@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import String, cast, func, or_, select
 
 from app.crud.base import CRUDBase
 from app.domains.market_data.models import (
@@ -67,7 +67,11 @@ class CRUDStock(CRUDBase[Stock, StockCreate, StockUpdate]):
 
         if search:
             pattern = f"%{search.strip()}%"
-            cond = or_(Stock.symbol.ilike(pattern), Stock.company_name.ilike(pattern))
+            cond = or_(
+                Stock.symbol.ilike(pattern),
+                Stock.company_name.ilike(pattern),
+                cast(Stock.aliases_json, String).ilike(pattern),
+            )
             stmt = stmt.where(cond)
             count_stmt = count_stmt.where(cond)
 

@@ -1,8 +1,9 @@
 """Framework-agnostic orchestration service for AI agent runs (Phase 4).
 
 Coordinates:
-- Frozen snapshot loading (``SnapshotAssetState`` + pinned ``SnapshotNewsItem``)
+- Frozen snapshot loading (``SnapshotAssetState``)
 - Deterministic stock scanner (50 -> top N)
+- Trusted-domain web search tool for live stock news (no DB news storage)
 - LangGraph Bull-vs-Bear -> Judge -> Citation Validator workflow
 - Blind-mode sealed ``TradingDecision`` creation for the competition's ``AI`` portfolio
 - Zero ``fastapi`` imports; flushes only (controller commits once).
@@ -39,6 +40,7 @@ from app.domains.agents.schemas import (
     RevealedDecisionItem,
     SealedDecisionStatusResponse,
 )
+from app.domains.agents.tools.web_search import StockNewsWebSearchTool
 from app.domains.analysis.crud import snapshot_crud
 from app.domains.analysis.exceptions import SnapshotNotFoundException
 from app.domains.competitions.crud import competition_crud
@@ -106,6 +108,7 @@ class AgentOrchestrator:
         use_cache: bool = True,
         dry_run: bool = False,
         llm_router: LLMRouter | None = None,
+        web_search_tool: StockNewsWebSearchTool | None = None,
         ai_paused: bool | None = None,
     ) -> AgentRunDetailResponse:
         """Execute a full debate run and flush all records (caller commits)."""
@@ -154,29 +157,10 @@ class AgentOrchestrator:
             return await self.get_run_detail(db, run=run)
 
         assets = await snapshot_crud.get_assets(db, snapshot_id)
-        news_rows, _ = await snapshot_crud.list_snapshot_news(db, snapshot_id=snapshot_id, skip=0, limit=200)
+        search_tool = web_search_tool or StockNewsWebSearchTool(settings=settings)
 
-        # Group pinned news items by linked symbol
-        news_by_symbol: dict[str, list[dict[str, str]]] = {}
-        global_news: list[dict[str, str]] = []
-        valid_news_ids: list[str] = []
-
-        for link_row, news_item in news_rows:
-            nid = str(news_item.id)
-            valid_news_ids.append(nid)
-            entry = {
-                "id": nid,
-                "source_name": news_item.source_name,
-                "published_at": news_item.published_at.isoformat() if news_item.published_at else "unknown",
-                "title": news_item.title,
-                "summary": news_item.summary or "",
-            }
-            global_news.append(entry)
-            for sym in link_row.linked_symbols_json or []:
-                news_by_symbol.setdefault(sym.upper(), []).append(entry)
-
-        news_counts = {sym: len(items) for sym, items in news_by_symbol.items()}
-        candidates = rank_candidates(assets, news_counts, max_candidates=top_k)
+        # Rank candidates deterministically from frozen snapshot indicators (no stored news).
+        candidates = rank_candidates(assets, {}, max_candidates=top_k)
         run.candidates_json = [c.model_dump(mode="json") for c in candidates]
         assets_by_symbol = {a.symbol.upper(): a for a in assets}
 
@@ -193,7 +177,8 @@ class AgentOrchestrator:
 
         for cand in candidates:
             asset = assets_by_symbol[cand.symbol]
-            sym_news = news_by_symbol.get(cand.symbol) or global_news[:5]
+            search_results = await search_tool.search_for_symbol(cand.symbol)
+            sym_news = search_tool.to_news_entries(search_results)
             news_block = format_news_block(sym_news)
             market_ctx = _build_market_context(cand.symbol, asset.close_price, asset.indicators_json or {})
 

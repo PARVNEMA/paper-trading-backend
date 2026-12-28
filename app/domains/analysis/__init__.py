@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from app.domains.analysis.models import SnapshotAssetState, SnapshotNewsItem
+from app.domains.analysis.models import SnapshotAssetState
 
 if TYPE_CHECKING:
     from fastapi import APIRouter
 
-__all__ = ["SnapshotAssetState", "SnapshotNewsItem", "router"]
+__all__ = ["SnapshotAssetState", "router"]
 
 
 def __getattr__(name: str) -> APIRouter:

@@ -20,9 +20,9 @@ def sanitize_untrusted_text(raw: str, max_len: int = 400) -> str:
 
 
 def format_news_block(news_items: Sequence[dict[str, str]]) -> str:
-    """Format pinned snapshot news items inside deterministic untrusted boundaries."""
+    """Format trusted web search news items inside deterministic untrusted boundaries."""
     if not news_items:
-        return "No linked news items in this frozen snapshot."
+        return "No trusted web news items found for this symbol."
     lines: list[str] = []
     for item in news_items:
         nid = sanitize_untrusted_text(item.get("id", ""), max_len=64)
@@ -30,5 +30,11 @@ def format_news_block(news_items: Sequence[dict[str, str]]) -> str:
         pub = sanitize_untrusted_text(item.get("published_at", "unknown"), max_len=40)
         title = sanitize_untrusted_text(item.get("title", ""), max_len=240)
         summary = sanitize_untrusted_text(item.get("summary", ""), max_len=320)
-        lines.append(f"- id={nid} | source={source} | published={pub} | title={title} | summary={summary}")
+        url = sanitize_untrusted_text(item.get("url", ""), max_len=240)
+        if url:
+            lines.append(
+                f"- id={nid} | source={source} | published={pub} | title={title} | summary={summary} | url={url}"
+            )
+        else:
+            lines.append(f"- id={nid} | source={source} | published={pub} | title={title} | summary={summary}")
     return "\n".join(lines)

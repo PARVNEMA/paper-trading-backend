@@ -79,6 +79,9 @@ def setup_logging() -> None:
         logging.getLogger(logger_name).handlers.clear()
         logging.getLogger(logger_name).propagate = True
 
+    for noisy_logger in ("yfinance", "peewee", "urllib3", "curl_cffi", "httpx", "httpcore"):
+        logging.getLogger(noisy_logger).setLevel(logging.WARNING)
+
 
 def get_logger(name: str) -> structlog.stdlib.BoundLogger:
     """Return a *structlog* bound logger for the given *name*.

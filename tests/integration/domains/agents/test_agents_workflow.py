@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING
@@ -12,10 +13,10 @@ import pytest
 from app.domains.agents.llm_router import LLMRouter, RawLLMResult
 from app.domains.agents.models import AgentRunStatus, ValidationStatus
 from app.domains.agents.service import agent_orchestrator
+from app.domains.agents.tools.web_search import StockNewsWebSearchTool, compute_result_id
 from app.domains.analysis.service import snapshot_builder
 from app.domains.competitions.models import Competition, CompetitionMode
 from app.domains.market_data.models import MarketCandle, Stock
-from app.domains.news.models import NewsEntityLink, NewsItem
 from app.domains.trading.models import (
     DecisionAction,
     DecisionStatus,
@@ -26,6 +27,35 @@ from app.domains.trading.models import (
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
+
+
+class FakeWebSearchProvider:
+    """In-memory web search provider returning deterministic trusted-domain results."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self.calls = 0
+
+    async def search(
+        self,
+        *,
+        query: str,
+        max_results: int,
+        timeout_seconds: float,
+    ) -> list[dict[str, str]]:
+        self.calls += 1
+        return [
+            {
+                "title": "TCS wins major banking transformation deal",
+                "url": self.url,
+                "snippet": "Multi-year deal boosts FY27 revenue visibility.",
+            },
+            {
+                "title": "Unverified blog post should be filtered",
+                "url": "https://untrusted-blog.example.com/tcs-rumor",
+                "snippet": "Should never reach the LLM.",
+            },
+        ]
 
 
 class ScriptedDebateProvider:
@@ -47,7 +77,7 @@ class ScriptedDebateProvider:
     ) -> RawLLMResult:
         self.calls += 1
         if "AgentDecisionOutput" in system_prompt:
-            cited = ["00000000-0000-0000-0000-00000000dead"] if self._hallucinate else [self._news_id]
+            cited = ["web-000000dead"] if self._hallucinate else [self._news_id]
             payload = {
                 "symbol": "TCS.NS",
                 "action": "BUY",
@@ -120,29 +150,6 @@ async def _seed_competition_and_snapshot(db: AsyncSession) -> tuple[Competition,
             )
         )
 
-    news = NewsItem(
-        source_name="TestWire",
-        source_url="https://example.com/rss",
-        article_url="https://example.com/tcs-wins-deal",
-        title="TCS wins major banking transformation deal",
-        summary="Multi-year deal boosts FY27 revenue visibility.",
-        published_at=cutoff - timedelta(hours=2),
-        fetched_at=cutoff - timedelta(hours=1),
-        content_hash="abc123",
-    )
-    db.add(news)
-    await db.flush()
-
-    db.add(
-        NewsEntityLink(
-            news_item_id=news.id,
-            symbol="TCS.NS",
-            match_method="SYMBOL_EXACT",
-            confidence=Decimal("1.0000"),
-        )
-    )
-    await db.flush()
-
     snapshot = await snapshot_builder.build_snapshot(
         db,
         competition_id=comp.id,
@@ -151,21 +158,23 @@ async def _seed_competition_and_snapshot(db: AsyncSession) -> tuple[Competition,
         symbols=["TCS.NS"],
     )
     await db.commit()
-    return comp, human_p, ai_p, str(snapshot.id), str(news.id)
+    article_url = "https://www.moneycontrol.com/news/business/tcs-wins-major-deal.html"
+    return comp, human_p, ai_p, str(snapshot.id), article_url
 
 
 @pytest.mark.asyncio
 async def test_end_to_end_agent_run_caching_and_blind_mode(db_session: AsyncSession) -> None:
-    import uuid
-
-    comp, human_p, _ai_p, snapshot_id_str, news_id = await _seed_competition_and_snapshot(db_session)
+    comp, human_p, _ai_p, snapshot_id_str, article_url = await _seed_competition_and_snapshot(db_session)
     snapshot_id = uuid.UUID(snapshot_id_str)
     exec_date = date(2026, 12, 25)
+    news_id = compute_result_id(article_url)
 
     fake_provider = ScriptedDebateProvider(news_id=news_id)
     router = LLMRouter(providers=[fake_provider])
+    search_provider = FakeWebSearchProvider(url=article_url)
+    search_tool = StockNewsWebSearchTool(provider=search_provider)
 
-    # 1. First run invokes fake LLM for Bull, Bear, and Judge (3 live calls)
+    # 1. First run invokes web search + fake LLM for Bull, Bear, and Judge (3 live calls)
     run1 = await agent_orchestrator.execute_run(
         db_session,
         competition_id=comp.id,
@@ -174,6 +183,7 @@ async def test_end_to_end_agent_run_caching_and_blind_mode(db_session: AsyncSess
         max_candidates=3,
         use_cache=True,
         llm_router=router,
+        web_search_tool=search_tool,
         ai_paused=False,
     )
     await db_session.commit()
@@ -185,6 +195,7 @@ async def test_end_to_end_agent_run_caching_and_blind_mode(db_session: AsyncSess
     assert run1.cache_hits_count == 0
     assert run1.decision_id is not None
     assert fake_provider.calls == 3
+    assert search_provider.calls == 1
     assert len(run1.call_logs) == 3
 
     # 2. Blind mode keeps AI decision SEALED before human submits
@@ -230,6 +241,7 @@ async def test_end_to_end_agent_run_caching_and_blind_mode(db_session: AsyncSess
         use_cache=True,
         dry_run=True,
         llm_router=router,
+        web_search_tool=search_tool,
         ai_paused=False,
     )
     await db_session.commit()
@@ -244,14 +256,14 @@ async def test_end_to_end_agent_run_caching_and_blind_mode(db_session: AsyncSess
 
 @pytest.mark.asyncio
 async def test_hallucinated_citation_degrades_run_to_no_trade(db_session: AsyncSession) -> None:
-    import uuid
-
-    comp, _human_p, _ai_p, snapshot_id_str, news_id = await _seed_competition_and_snapshot(db_session)
+    comp, _human_p, _ai_p, snapshot_id_str, article_url = await _seed_competition_and_snapshot(db_session)
     snapshot_id = uuid.UUID(snapshot_id_str)
     exec_date = date(2026, 12, 26)
+    news_id = compute_result_id(article_url)
 
     fake_provider = ScriptedDebateProvider(news_id=news_id, hallucinate=True)
     router = LLMRouter(providers=[fake_provider])
+    search_tool = StockNewsWebSearchTool(provider=FakeWebSearchProvider(url=article_url))
 
     run = await agent_orchestrator.execute_run(
         db_session,
@@ -260,6 +272,7 @@ async def test_hallucinated_citation_degrades_run_to_no_trade(db_session: AsyncS
         execution_date=exec_date,
         use_cache=False,
         llm_router=router,
+        web_search_tool=search_tool,
         ai_paused=False,
     )
     await db_session.commit()

@@ -20,7 +20,6 @@ class SnapshotCreateRequest(BaseModel):
         default=None,
         description="Optional explicit symbol list; defaults to active universe + benchmark + index.",
     )
-    lookback_hours: int = Field(default=72, ge=1, le=720)
     candle_limit: int = Field(default=300, ge=20, le=1000)
 
 
@@ -34,20 +33,6 @@ class SnapshotAssetStateResponse(BaseModel):
     close_price: Decimal | None
     data_status: str
     indicators_json: dict[str, Any] = Field(default_factory=dict)
-
-
-class SnapshotNewsItemResponse(BaseModel):
-    """Pinned news article belonging to a frozen snapshot."""
-
-    news_item_id: UUID
-    source_name: str
-    article_url: str
-    title: str
-    summary: str | None = None
-    published_at: datetime | None = None
-    fetched_at: datetime
-    timestamp_missing: bool
-    linked_symbols: list[str] = Field(default_factory=list)
 
 
 class SnapshotResponse(BaseModel):
@@ -68,8 +53,6 @@ class SnapshotResponse(BaseModel):
 
 
 class SnapshotDetailResponse(SnapshotResponse):
-    """Full frozen snapshot including asset states and pinned news count."""
+    """Full frozen snapshot including asset states."""
 
-    news_count: int
     assets: list[SnapshotAssetStateResponse] = Field(default_factory=list)
-    news_ids: list[UUID] = Field(default_factory=list)

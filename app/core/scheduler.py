@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
@@ -15,8 +15,6 @@ from sqlalchemy import text
 from app.core.config import get_settings
 from app.db.session import _get_session_factory
 from app.domains.market_data.service import MarketDataService
-from app.domains.news.crud import news_crud
-from app.domains.news.service import NewsService
 from app.domains.system_events.crud import system_event_crud
 from app.domains.system_events.models import EventSeverity
 
@@ -70,22 +68,25 @@ async def advisory_lock(db: AsyncSession, lock_key: int) -> AsyncIterator[bool]:
 
 
 async def run_morning_job() -> bool:
-    """Morning IST job (default 08:30 IST): sync RSS news under advisory lock."""
+    """Morning IST job (default 08:30 IST): record scheduler readiness under advisory lock."""
     session_factory = _get_session_factory()
     async with session_factory() as db, advisory_lock(db, MORNING_LOCK_KEY) as acquired:
         if not acquired:
             logger.info("Skipping morning job — advisory lock %d already held", MORNING_LOCK_KEY)
             return False
         try:
-            summary = await NewsService().sync_feeds(db)
-            total_dups = summary.total_duplicates_url + summary.total_duplicates_fuzzy
+            settings = get_settings()
             await system_event_crud.record(
                 db,
                 event_type="SCHEDULER_MORNING_RUN",
                 severity=EventSeverity.INFO,
                 source="scheduler",
-                message=f"Morning news sync complete: {summary.total_inserted} new item(s)",
-                details_json={"inserted": summary.total_inserted, "duplicates": total_dups},
+                message="Morning check complete (live web search enabled for AI agents)",
+                details_json={
+                    "checked_at_utc": datetime.now(UTC).isoformat(),
+                    "web_search_enabled": settings.WEB_SEARCH_ENABLED,
+                    "trusted_news_domains": settings.TRUSTED_NEWS_DOMAINS,
+                },
             )
             await db.commit()
             return True
@@ -95,8 +96,8 @@ async def run_morning_job() -> bool:
             return False
 
 
-async def run_evening_job(*, news_retention_days: int = 30) -> bool:
-    """Evening IST job (default 16:15 IST): sync tracked stocks EOD and prune old unpinned news."""
+async def run_evening_job() -> bool:
+    """Evening IST job (default 16:15 IST): sync tracked stocks EOD candles."""
     session_factory = _get_session_factory()
     async with session_factory() as db, advisory_lock(db, EVENING_LOCK_KEY) as acquired:
         if not acquired:
@@ -104,8 +105,6 @@ async def run_evening_job(*, news_retention_days: int = 30) -> bool:
             return False
         try:
             sync_summary = await MarketDataService().sync_daily_candles(db, lookback_days=5)
-            cutoff_utc = datetime.now(UTC) - timedelta(days=news_retention_days)
-            pruned_news = await news_crud.delete_unpinned_older_than(db, cutoff_utc=cutoff_utc)
             await system_event_crud.record(
                 db,
                 event_type="SCHEDULER_EVENING_RUN",
@@ -113,14 +112,13 @@ async def run_evening_job(*, news_retention_days: int = 30) -> bool:
                 source="scheduler",
                 message=(
                     f"Evening EOD sync complete: {sync_summary.synced_symbols}/{sync_summary.requested_symbols} "
-                    f"tracked stock(s), {pruned_news} old news item(s) pruned"
+                    "tracked stock(s)"
                 ),
                 details_json={
                     "synced_symbols": sync_summary.synced_symbols,
                     "requested_symbols": sync_summary.requested_symbols,
                     "failed_symbols": sync_summary.failed_symbols,
                     "candles_upserted": sync_summary.candles_upserted,
-                    "pruned_news": pruned_news,
                 },
             )
             await db.commit()

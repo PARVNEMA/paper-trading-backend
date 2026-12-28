@@ -9,7 +9,6 @@ from app.domains.analysis.exceptions import SnapshotNotFoundException
 from app.domains.analysis.schemas import (
     SnapshotCreateRequest,
     SnapshotDetailResponse,
-    SnapshotNewsItemResponse,
     SnapshotResponse,
 )
 from app.domains.analysis.service import SnapshotBuilder
@@ -40,7 +39,6 @@ class AnalysisController:
             trade_date=payload.trade_date,
             cutoff_utc=payload.cutoff_utc,
             symbols=payload.symbols,
-            lookback_hours=payload.lookback_hours,
             candle_limit=payload.candle_limit,
         )
         await db.commit()
@@ -69,39 +67,6 @@ class AnalysisController:
         if snapshot is None:
             raise SnapshotNotFoundException(str(snapshot_id))
         return await self.builder.get_snapshot_detail(db, snapshot=snapshot)
-
-    async def list_snapshot_news(
-        self,
-        db: AsyncSession,
-        *,
-        snapshot_id: UUID,
-        skip: int = 0,
-        limit: int = 50,
-    ) -> tuple[list[SnapshotNewsItemResponse], int]:
-        snapshot = await snapshot_crud.get(db, snapshot_id)
-        if snapshot is None:
-            raise SnapshotNotFoundException(str(snapshot_id))
-        rows, total = await snapshot_crud.list_snapshot_news(
-            db,
-            snapshot_id=snapshot_id,
-            skip=skip,
-            limit=limit,
-        )
-        responses = [
-            SnapshotNewsItemResponse(
-                news_item_id=news.id,
-                source_name=news.source_name,
-                article_url=news.article_url,
-                title=news.title,
-                summary=news.summary,
-                published_at=news.published_at,
-                fetched_at=news.fetched_at,
-                timestamp_missing=news.timestamp_missing,
-                linked_symbols=link.linked_symbols_json,
-            )
-            for link, news in rows
-        ]
-        return responses, total
 
 
 analysis_controller = AnalysisController()

@@ -94,6 +94,81 @@ NIFTY50_SEED: tuple[SeedStock, ...] = (
     SeedStock("WIPRO.NS", "Wipro Limited", "Information Technology", ("Wipro",)),
 )
 
+NIFTY_NEXT50_SEED: tuple[SeedStock, ...] = (
+    SeedStock("ABB.NS", "ABB India Limited", "Capital Goods", ("ABB", "ABB India")),
+    SeedStock("ADANIENSOL.NS", "Adani Energy Solutions Limited", "Power", ("Adani Energy",)),
+    SeedStock("ADANIGREEN.NS", "Adani Green Energy Limited", "Power", ("Adani Green",)),
+    SeedStock("ADANIPOWER.NS", "Adani Power Limited", "Power", ("Adani Power",)),
+    SeedStock("AMBUJACEM.NS", "Ambuja Cements Limited", "Construction Materials", ("Ambuja Cement",)),
+    SeedStock("ATGL.NS", "Adani Total Gas Limited", "Energy", ("Adani Total Gas", "ATGL")),
+    SeedStock("AUROPHARMA.NS", "Aurobindo Pharma Limited", "Healthcare", ("Aurobindo Pharma",)),
+    SeedStock("BAJAJHLDNG.NS", "Bajaj Holdings & Investment Limited", "Financial Services", ("Bajaj Holdings",)),
+    SeedStock("BANKBARODA.NS", "Bank of Baroda", "Financial Services", ("Bank of Baroda", "BoB")),
+    SeedStock("BOSCHLTD.NS", "Bosch Limited", "Automobile", ("Bosch",)),
+    SeedStock("CANBK.NS", "Canara Bank", "Financial Services", ("Canara Bank",)),
+    SeedStock("CGPOWER.NS", "CG Power and Industrial Solutions Limited", "Capital Goods", ("CG Power",)),
+    SeedStock(
+        "CHOLAFIN.NS",
+        "Cholamandalam Investment and Finance Company Limited",
+        "Financial Services",
+        ("Chola Finance", "Cholamandalam"),
+    ),
+    SeedStock("COLPAL.NS", "Colgate-Palmolive (India) Limited", "FMCG", ("Colgate",)),
+    SeedStock("DABUR.NS", "Dabur India Limited", "FMCG", ("Dabur",)),
+    SeedStock("DIVISLAB.NS", "Divi's Laboratories Limited", "Healthcare", ("Divis Lab", "Divi's Lab")),
+    SeedStock("DLF.NS", "DLF Limited", "Realty", ("DLF",)),
+    SeedStock("DMART.NS", "Avenue Supermarts Limited", "Consumer Services", ("DMart", "Avenue Supermarts")),
+    SeedStock("ETERNAL.NS", "Eternal Limited", "Consumer Services", ("Eternal", "Zomato")),
+    SeedStock("GAIL.NS", "GAIL (India) Limited", "Energy", ("GAIL",)),
+    SeedStock("GODREJCP.NS", "Godrej Consumer Products Limited", "FMCG", ("Godrej Consumer", "GCPL")),
+    SeedStock("HAL.NS", "Hindustan Aeronautics Limited", "Capital Goods", ("HAL", "Hindustan Aeronautics")),
+    SeedStock("HAVELLS.NS", "Havells India Limited", "Consumer Durables", ("Havells",)),
+    SeedStock("HYUNDAI.NS", "Hyundai Motor India Limited", "Automobile", ("Hyundai", "Hyundai India")),
+    SeedStock(
+        "ICICIGI.NS",
+        "ICICI Lombard General Insurance Company Limited",
+        "Financial Services",
+        ("ICICI Lombard",),
+    ),
+    SeedStock(
+        "ICICIPRULI.NS",
+        "ICICI Prudential Life Insurance Company Limited",
+        "Financial Services",
+        ("ICICI Pru Life", "ICICI Prudential"),
+    ),
+    SeedStock("INDHOTEL.NS", "The Indian Hotels Company Limited", "Consumer Services", ("Indian Hotels", "Taj")),
+    SeedStock("INDIGO.NS", "InterGlobe Aviation Limited", "Services", ("IndiGo", "InterGlobe")),
+    SeedStock("IOC.NS", "Indian Oil Corporation Limited", "Energy", ("Indian Oil", "IOC")),
+    SeedStock(
+        "IRFC.NS",
+        "Indian Railway Finance Corporation Limited",
+        "Financial Services",
+        ("IRFC",),
+    ),
+    SeedStock("JINDALSTEL.NS", "Jindal Steel & Power Limited", "Metals & Mining", ("Jindal Steel",)),
+    SeedStock("JIOFIN.NS", "Jio Financial Services Limited", "Financial Services", ("Jio Financial", "JioFin")),
+    SeedStock("LICI.NS", "Life Insurance Corporation of India", "Financial Services", ("LIC", "LIC India")),
+    SeedStock("LODHA.NS", "Macrotech Developers Limited", "Realty", ("Lodha", "Macrotech")),
+    SeedStock("LTIM.NS", "LTIMindtree Limited", "Information Technology", ("LTIMindtree", "Mindtree")),
+    SeedStock("LUPIN.NS", "Lupin Limited", "Healthcare", ("Lupin",)),
+    SeedStock("MARICO.NS", "Marico Limited", "FMCG", ("Marico",)),
+    SeedStock("MAXHEALTH.NS", "Max Healthcare Institute Limited", "Healthcare", ("Max Healthcare",)),
+    SeedStock("MOTHERSON.NS", "Samvardhana Motherson International Limited", "Automobile", ("Motherson",)),
+    SeedStock("NAUKRI.NS", "Info Edge (India) Limited", "Consumer Services", ("Naukri", "Info Edge")),
+    SeedStock("PFC.NS", "Power Finance Corporation Limited", "Financial Services", ("PFC", "Power Finance")),
+    SeedStock("PIDILITIND.NS", "Pidilite Industries Limited", "Chemicals", ("Pidilite", "Fevicol")),
+    SeedStock("PNB.NS", "Punjab National Bank", "Financial Services", ("PNB",)),
+    SeedStock("RECLTD.NS", "REC Limited", "Financial Services", ("REC",)),
+    SeedStock("SBICARD.NS", "SBI Cards and Payment Services Limited", "Financial Services", ("SBI Card",)),
+    SeedStock("SHREECEM.NS", "Shree Cement Limited", "Construction Materials", ("Shree Cement",)),
+    SeedStock("SIEMENS.NS", "Siemens Limited", "Capital Goods", ("Siemens",)),
+    SeedStock("TATAPOWER.NS", "Tata Power Company Limited", "Power", ("Tata Power",)),
+    SeedStock("TORNTPHARM.NS", "Torrent Pharmaceuticals Limited", "Healthcare", ("Torrent Pharma",)),
+    SeedStock("TVSMOTOR.NS", "TVS Motor Company Limited", "Automobile", ("TVS Motor", "TVS")),
+)
+
+NIFTY100_SEED: tuple[SeedStock, ...] = (*NIFTY50_SEED, *NIFTY_NEXT50_SEED)
+
 # Representative NSE holidays for seeding 2026 calendar (update from official NSE circular as needed).
 NSE_SEED_HOLIDAYS_2026: tuple[tuple[date, str], ...] = (
     (date(2026, 1, 26), "Republic Day"),
@@ -115,8 +190,8 @@ NSE_SEED_HOLIDAYS_2026: tuple[tuple[date, str], ...] = (
 
 
 def all_seed_stocks() -> tuple[SeedStock, ...]:
-    """Return all static catalog entries (NIFTY 50 + benchmark + context index)."""
-    return (*NIFTY50_SEED, BENCHMARK_SEED, CONTEXT_INDEX_SEED)
+    """Return all static catalog entries (NIFTY 100 + benchmark + context index)."""
+    return (*NIFTY100_SEED, BENCHMARK_SEED, CONTEXT_INDEX_SEED)
 
 
 _SEED_BY_SYMBOL: dict[str, SeedStock] = {s.symbol.upper(): s for s in all_seed_stocks()}

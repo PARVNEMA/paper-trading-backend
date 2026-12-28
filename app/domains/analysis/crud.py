@@ -6,9 +6,8 @@ from typing import TYPE_CHECKING
 
 from sqlalchemy import func, select
 
-from app.domains.analysis.models import SnapshotAssetState, SnapshotNewsItem
+from app.domains.analysis.models import SnapshotAssetState
 from app.domains.market_data.models import MarketCandle, MarketSnapshot
-from app.domains.news.models import NewsItem
 
 if TYPE_CHECKING:
     from datetime import date, datetime
@@ -74,37 +73,6 @@ class CRUDSnapshot:
             .order_by(SnapshotAssetState.symbol.asc())
         )
         return list((await db.execute(stmt)).scalars().all())
-
-    async def get_news_ids(self, db: AsyncSession, snapshot_id: UUID) -> list[UUID]:
-        stmt = (
-            select(SnapshotNewsItem.news_item_id)
-            .where(SnapshotNewsItem.snapshot_id == snapshot_id)
-            .order_by(SnapshotNewsItem.news_item_id.asc())
-        )
-        return list((await db.execute(stmt)).scalars().all())
-
-    async def list_snapshot_news(
-        self,
-        db: AsyncSession,
-        *,
-        snapshot_id: UUID,
-        skip: int = 0,
-        limit: int = 50,
-    ) -> tuple[list[tuple[SnapshotNewsItem, NewsItem]], int]:
-        items_stmt = (
-            select(SnapshotNewsItem, NewsItem)
-            .join(NewsItem, NewsItem.id == SnapshotNewsItem.news_item_id)
-            .where(SnapshotNewsItem.snapshot_id == snapshot_id)
-            .order_by(NewsItem.published_at.desc().nullslast(), NewsItem.article_url.asc())
-            .offset(skip)
-            .limit(limit)
-        )
-        count_stmt = (
-            select(func.count()).select_from(SnapshotNewsItem).where(SnapshotNewsItem.snapshot_id == snapshot_id)
-        )
-        rows = [(r[0], r[1]) for r in (await db.execute(items_stmt)).all()]
-        total = int((await db.execute(count_stmt)).scalar_one())
-        return rows, total
 
     async def get_candles_as_of(
         self,

@@ -13,7 +13,6 @@ from app.domains.agents.models import (  # noqa: F401
 )
 from app.domains.analysis.models import (  # noqa: F401
     SnapshotAssetState,
-    SnapshotNewsItem,
 )
 from app.domains.competitions.models import Competition  # noqa: F401
 from app.domains.market_data.models import (  # noqa: F401
@@ -23,10 +22,6 @@ from app.domains.market_data.models import (  # noqa: F401
     Nifty50Quote,
     Stock,
     UniverseConstituent,
-)
-from app.domains.news.models import (  # noqa: F401
-    NewsEntityLink,
-    NewsItem,
 )
 from app.domains.system_events.models import SystemEvent  # noqa: F401
 from app.domains.trading.models import (  # noqa: F401
@@ -52,8 +47,6 @@ __all__ = [
     "MarketCandle",
     "MarketSnapshot",
     "Nifty50Quote",
-    "NewsEntityLink",
-    "NewsItem",
     "Order",
     "OrderFill",
     "Portfolio",
@@ -62,7 +55,6 @@ __all__ = [
     "Position",
     "RiskCheck",
     "SnapshotAssetState",
-    "SnapshotNewsItem",
     "Stock",
     "SystemEvent",
     "Trade",
