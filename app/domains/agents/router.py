@@ -13,6 +13,9 @@ from app.db.session import get_db
 from app.dependencies.auth import get_current_active_user
 from app.domains.agents.controller import agent_controller
 from app.domains.agents.schemas import (
+    AgentEvaluateRequest,
+    AgentEvaluateResponse,
+    AgentNewsTestResponse,
     AgentRunDetailResponse,
     AgentRunRequest,
     AgentRunResponse,
@@ -26,6 +29,43 @@ router = APIRouter()
 
 DbSessionDep = Annotated[AsyncSession, Depends(get_db)]
 CurrentUserDep = Annotated[User, Depends(get_current_active_user)]
+
+
+@router.get(
+    "/news-test",
+    response_model=ApiResponse[AgentNewsTestResponse],
+    status_code=status.HTTP_200_OK,
+    summary="Test the AI news search tool directly for a symbol (with raw vs filtered diagnostics)",
+    tags=["agents"],
+)
+async def test_news_search(
+    _user: CurrentUserDep,
+    symbol: Annotated[str, Query(min_length=1, max_length=32)],
+    company_name: Annotated[str | None, Query(max_length=120)] = None,
+    max_results: Annotated[int | None, Query(ge=1, le=20)] = None,
+) -> ApiResponse[AgentNewsTestResponse]:
+    result = await agent_controller.test_news_search(
+        symbol=symbol,
+        company_name=company_name,
+        max_results=max_results,
+    )
+    return ApiResponse.ok(result, message="News search test completed")
+
+
+@router.post(
+    "/evaluate",
+    response_model=ApiResponse[AgentEvaluateResponse],
+    status_code=status.HTTP_200_OK,
+    summary="Statelessly evaluate a single symbol with Bull/Bear debate (for direct AI testing)",
+    tags=["agents"],
+)
+async def evaluate_symbol(
+    payload: AgentEvaluateRequest,
+    db: DbSessionDep,
+    _user: CurrentUserDep,
+) -> ApiResponse[AgentEvaluateResponse]:
+    result = await agent_controller.evaluate_symbol(db, payload=payload)
+    return ApiResponse.ok(result, message="Agent evaluation completed")
 
 
 @router.post(

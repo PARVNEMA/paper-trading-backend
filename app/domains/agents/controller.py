@@ -15,6 +15,9 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from app.domains.agents.schemas import (
+        AgentEvaluateRequest,
+        AgentEvaluateResponse,
+        AgentNewsTestResponse,
         AgentRunDetailResponse,
         AgentRunRequest,
         AgentRunResponse,
@@ -97,6 +100,37 @@ class AgentController:
         )
         await db.commit()
         return result
+
+    async def evaluate_symbol(
+        self,
+        db: AsyncSession,
+        *,
+        payload: AgentEvaluateRequest,
+    ) -> AgentEvaluateResponse:
+        result = await agent_orchestrator.evaluate_symbol(
+            db,
+            symbol=payload.symbol,
+            trade_date=payload.trade_date,
+            candle_limit=payload.candle_limit,
+            fetch_news=payload.fetch_news,
+            use_cache=payload.use_cache,
+        )
+        if payload.use_cache:
+            await db.commit()
+        return result
+
+    async def test_news_search(
+        self,
+        *,
+        symbol: str,
+        company_name: str | None = None,
+        max_results: int | None = None,
+    ) -> AgentNewsTestResponse:
+        return await agent_orchestrator.test_news_search(
+            symbol=symbol,
+            company_name=company_name,
+            max_results=max_results,
+        )
 
 
 agent_controller = AgentController()

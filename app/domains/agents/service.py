@@ -35,6 +35,9 @@ from app.domains.agents.scanner import rank_candidates
 from app.domains.agents.schemas import (
     AgentCallLogResponse,
     AgentCandidateDecisionResponse,
+    AgentEvaluateCallLog,
+    AgentEvaluateResponse,
+    AgentNewsTestResponse,
     AgentRunDetailResponse,
     BlindDecisionRevealResponse,
     RevealedDecisionItem,
@@ -45,6 +48,8 @@ from app.domains.analysis.crud import snapshot_crud
 from app.domains.analysis.exceptions import SnapshotNotFoundException
 from app.domains.competitions.crud import competition_crud
 from app.domains.competitions.exceptions import CompetitionNotFoundException
+from app.domains.market_data.indicators import calculate_indicators
+from app.domains.market_data.models import DataStatus
 from app.domains.market_data.service import MarketDataService
 from app.domains.system_events.crud import system_event_crud
 from app.domains.system_events.models import EventSeverity
@@ -85,12 +90,42 @@ def _to_decimal_or_none(val: Any) -> Decimal | None:
         return None
 
 
-def _build_market_context(asset_symbol: str, asset_close: Decimal | None, indicators: dict[str, Any]) -> str:
+def _build_market_context(
+    asset_symbol: str,
+    asset_close: Decimal | None,
+    indicators: dict[str, Any],
+    *,
+    data_status: str | None = None,
+    warnings: list[str] | None = None,
+) -> str:
+    volume_ratio = indicators.get("volume_ratio")
+    if volume_ratio is None:
+        volume_ratio = indicators.get("volume_ratio_20")
+    all_warnings: list[str] = []
+    if warnings:
+        all_warnings.extend(str(w) for w in warnings)
+    ind_warnings = indicators.get("warnings")
+    if isinstance(ind_warnings, list):
+        all_warnings.extend(str(w) for w in ind_warnings)
     return (
-        f"symbol={asset_symbol}, close={asset_close}, "
-        f"ema20={indicators.get('ema_20')}, ema50={indicators.get('ema_50')}, "
-        f"rsi14={indicators.get('rsi_14')}, atr14={indicators.get('atr_14')}, "
-        f"volume_ratio_20={indicators.get('volume_ratio_20')}"
+        f"symbol={asset_symbol}, "
+        f"data_status={data_status or 'UNKNOWN'}, "
+        f"as_of_date={indicators.get('as_of_date')}, "
+        f"candles_count={indicators.get('candles_count')}, "
+        f"close={asset_close}, "
+        f"ema20={indicators.get('ema_20')}, "
+        f"ema50={indicators.get('ema_50')}, "
+        f"rsi14={indicators.get('rsi_14')}, "
+        f"atr14={indicators.get('atr_14')}, "
+        f"volume_avg_20={indicators.get('volume_avg_20')}, "
+        f"volume_ratio={volume_ratio}, "
+        f"return_5d_pct={indicators.get('return_5d_pct')}, "
+        f"return_20d_pct={indicators.get('return_20d_pct')}, "
+        f"high_52w={indicators.get('high_52w')}, "
+        f"low_52w={indicators.get('low_52w')}, "
+        f"distance_to_52w_high_pct={indicators.get('distance_to_52w_high_pct')}, "
+        f"distance_to_52w_low_pct={indicators.get('distance_to_52w_low_pct')}, "
+        f"warnings={all_warnings}"
     )
 
 
@@ -180,7 +215,12 @@ class AgentOrchestrator:
             search_results = await search_tool.search_for_symbol(cand.symbol)
             sym_news = search_tool.to_news_entries(search_results)
             news_block = format_news_block(sym_news)
-            market_ctx = _build_market_context(cand.symbol, asset.close_price, asset.indicators_json or {})
+            market_ctx = _build_market_context(
+                cand.symbol,
+                asset.close_price,
+                asset.indicators_json or {},
+                data_status=asset.data_status,
+            )
 
             initial_state: DebateState = {
                 "run_id": str(run.id),
@@ -471,6 +511,182 @@ class AgentOrchestrator:
                 metadata_json=ai_dec.metadata_json or {},
             ),
             message="AI decision revealed.",
+        )
+
+    async def evaluate_symbol(
+        self,
+        db: AsyncSession,
+        *,
+        symbol: str,
+        trade_date: date | None = None,
+        candle_limit: int = 300,
+        fetch_news: bool = True,
+        use_cache: bool = False,
+        llm_router: LLMRouter | None = None,
+        web_search_tool: StockNewsWebSearchTool | None = None,
+        ai_paused: bool | None = None,
+    ) -> AgentEvaluateResponse:
+        """Run the Bull/Bear debate directly on a single symbol without creating an AgentRun or decision."""
+        normalized_symbol = symbol.strip().upper()
+        now_utc = datetime.now(UTC)
+        eval_date = trade_date or now_utc.date()
+
+        settings = get_settings()
+        paused = settings.AI_PAUSED if ai_paused is None else ai_paused
+        router = llm_router or LLMRouter(settings=settings)
+        budget = RunBudget(
+            max_calls=settings.MAX_LLM_CALLS_PER_RUN,
+            max_tokens=settings.MAX_LLM_TOKENS_PER_RUN,
+        )
+
+        warnings: list[str] = []
+        candles = await snapshot_crud.get_candles_as_of(
+            db,
+            symbol=normalized_symbol,
+            trade_date=eval_date,
+            cutoff_utc=now_utc,
+            limit=candle_limit,
+        )
+
+        indicators_json: dict[str, Any] = {}
+        close_price: Decimal | None = None
+        if candles:
+            ind = calculate_indicators(normalized_symbol, candles)
+            indicators_json = ind.model_dump(mode="json")
+            close_price = ind.close_price
+            if ind.as_of_date is not None and ind.as_of_date < eval_date:
+                data_status = DataStatus.STALE.value
+                warnings.append(
+                    f"{normalized_symbol}: latest candle {ind.as_of_date.isoformat()} "
+                    f"older than {eval_date.isoformat()}"
+                )
+            else:
+                data_status = DataStatus.FRESH.value
+        else:
+            data_status = DataStatus.PENDING_DATA.value
+            warnings.append(f"{normalized_symbol}: no valid candles in DB as of {eval_date.isoformat()}")
+
+        if paused:
+            return AgentEvaluateResponse(
+                symbol=normalized_symbol,
+                trade_date=eval_date,
+                data_status=data_status,
+                close_price=close_price,
+                indicators=indicators_json,
+                validation_status=ValidationStatus.NO_TRADE.value,
+                errors=["AI_PAUSED kill switch is active"],
+                warnings=warnings,
+            )
+
+        sym_news: list[dict[str, Any]] = []
+        if fetch_news:
+            search_tool = web_search_tool or StockNewsWebSearchTool(settings=settings)
+            search_results = await search_tool.search_for_symbol(normalized_symbol)
+            sym_news = search_tool.to_news_entries(search_results)
+            if not sym_news:
+                warnings.append(
+                    f"{normalized_symbol}: web search returned 0 trusted news articles "
+                    "(check network access, DuckDuckGo throttling, or TRUSTED_NEWS_DOMAINS)"
+                )
+        news_block = format_news_block(sym_news)
+        market_ctx = _build_market_context(
+            normalized_symbol,
+            close_price,
+            indicators_json,
+            data_status=data_status,
+            warnings=warnings,
+        )
+
+        graph = build_debate_graph(
+            llm_router=router,
+            budget=budget,
+            db=db if use_cache else None,
+            use_cache=use_cache,
+            ai_paused=paused,
+        )
+
+        initial_state: DebateState = {
+            "run_id": f"eval:{normalized_symbol}:{eval_date.isoformat()}",
+            "snapshot_id": "stateless",
+            "symbol": normalized_symbol,
+            "market_context": market_ctx,
+            "news_block": news_block,
+            "valid_news_ids": [item["id"] for item in sym_news],
+            "errors": [],
+            "call_logs": [],
+        }
+        result = await graph.ainvoke(
+            initial_state,
+            config={"configurable": {"thread_id": f"eval:{normalized_symbol}"}},
+        )
+
+        call_logs = [
+            AgentEvaluateCallLog(
+                symbol=str(raw_log["symbol"]),
+                node_name=str(raw_log["node_name"]),
+                provider=str(raw_log["provider"]),
+                model=str(raw_log["model"]),
+                prompt_version=str(raw_log["prompt_version"]),
+                prompt_hash=str(raw_log["prompt_hash"]),
+                cache_hit=bool(raw_log["cache_hit"]),
+                tokens_in=int(raw_log["tokens_in"]),
+                tokens_out=int(raw_log["tokens_out"]),
+                latency_ms=int(raw_log["latency_ms"]),
+                status=str(raw_log["status"]),
+                error_message=raw_log.get("error_message"),
+            )
+            for raw_log in result.get("call_logs", [])
+        ]
+
+        return AgentEvaluateResponse(
+            symbol=normalized_symbol,
+            trade_date=eval_date,
+            data_status=data_status,
+            close_price=close_price,
+            indicators=indicators_json,
+            news_count=len(sym_news),
+            news_items=sym_news,
+            bull_case=dict(result.get("bull_case") or {}),
+            bear_case=dict(result.get("bear_case") or {}),
+            decision=dict(result.get("decision") or {}),
+            validation_status=str(result.get("validation_status") or ValidationStatus.NO_TRADE.value),
+            errors=list(result.get("errors") or []),
+            warnings=warnings,
+            call_logs=call_logs,
+            llm_calls_count=budget.calls_used,
+            cache_hits_count=budget.cache_hits,
+            tokens_in_total=budget.tokens_in,
+            tokens_out_total=budget.tokens_out,
+        )
+
+    async def test_news_search(
+        self,
+        *,
+        symbol: str,
+        company_name: str | None = None,
+        max_results: int | None = None,
+        web_search_tool: StockNewsWebSearchTool | None = None,
+    ) -> AgentNewsTestResponse:
+        """Run the AI news search tool directly and return raw/filtered diagnostics."""
+        normalized_symbol = symbol.strip().upper()
+        search_tool = web_search_tool or StockNewsWebSearchTool(settings=get_settings())
+        diag = await search_tool.search_for_symbol_with_diagnostics(
+            normalized_symbol,
+            company_name=company_name,
+            max_results=max_results,
+        )
+        return AgentNewsTestResponse(
+            symbol=normalized_symbol,
+            query=diag.query,
+            scoped_query=diag.scoped_query,
+            enabled=diag.enabled,
+            trusted_domains=diag.trusted_domains,
+            raw_count=diag.raw_count,
+            filtered_out_count=diag.filtered_out_count,
+            filtered_out_sample=diag.filtered_out_sample,
+            accepted_count=diag.accepted_count,
+            articles=[item.model_dump(mode="json") for item in diag.results],
+            error=diag.error,
         )
 
 

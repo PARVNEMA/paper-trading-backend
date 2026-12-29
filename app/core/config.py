@@ -102,6 +102,12 @@ class Settings(BaseSettings):
     SCANNER_MAX_CANDIDATES: int = 6
     LLM_CACHE_ENABLED: bool = True
 
+    # ── LangSmith Observability ──────────────────────────────────────────
+    LANGSMITH_TRACING: bool = False
+    LANGSMITH_API_KEY: str = ""
+    LANGSMITH_PROJECT: str = "agentic-trading"
+    LANGSMITH_ENDPOINT: str = "https://api.smith.langchain.com"
+
     # ── Scheduler & Analytics (Phase 5) ──────────────────────────────────
     SCHEDULER_ENABLED: bool = False
     SCHEDULER_MORNING_HOUR_IST: int = 8

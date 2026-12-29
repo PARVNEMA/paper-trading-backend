@@ -213,3 +213,78 @@ class BlindDecisionRevealResponse(BaseModel):
     sealed: bool
     decision: RevealedDecisionItem | None = None
     message: str
+
+
+class AgentEvaluateRequest(BaseModel):
+    """Stateless single-symbol AI evaluation request (for direct testing)."""
+
+    symbol: str = Field(..., min_length=1, max_length=32, description="Ticker symbol to evaluate, e.g. TCS.NS.")
+    trade_date: date | None = Field(
+        default=None,
+        description="Optional date for DB candle lookup (defaults to current UTC date).",
+    )
+    candle_limit: int = Field(default=300, ge=20, le=1000)
+    fetch_news: bool = Field(
+        default=True,
+        description="When true, fetches live stock news via the web search tool.",
+    )
+    use_cache: bool = Field(
+        default=False,
+        description="When true, reads/writes llm_response_cache; default false keeps the call zero-write.",
+    )
+
+
+class AgentEvaluateCallLog(BaseModel):
+    """In-memory LLM call telemetry item returned by ``POST /api/v1/agents/evaluate``."""
+
+    symbol: str
+    node_name: str
+    provider: str
+    model: str
+    prompt_version: str
+    prompt_hash: str
+    cache_hit: bool
+    tokens_in: int
+    tokens_out: int
+    latency_ms: int
+    status: str
+    error_message: str | None = None
+
+
+class AgentEvaluateResponse(BaseModel):
+    """Stateless Bull/Bear debate + Judge evaluation result for a single symbol."""
+
+    symbol: str
+    trade_date: date
+    data_status: str
+    close_price: Decimal | None = None
+    indicators: dict[str, Any] = Field(default_factory=dict)
+    news_count: int = 0
+    news_items: list[dict[str, Any]] = Field(default_factory=list)
+    bull_case: dict[str, Any] = Field(default_factory=dict)
+    bear_case: dict[str, Any] = Field(default_factory=dict)
+    decision: dict[str, Any] = Field(default_factory=dict)
+    validation_status: str
+    errors: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    call_logs: list[AgentEvaluateCallLog] = Field(default_factory=list)
+    llm_calls_count: int = 0
+    cache_hits_count: int = 0
+    tokens_in_total: int = 0
+    tokens_out_total: int = 0
+
+
+class AgentNewsTestResponse(BaseModel):
+    """Diagnostic response showing what the AI web search tool fetches for a symbol."""
+
+    symbol: str
+    query: str
+    scoped_query: str
+    enabled: bool
+    trusted_domains: list[str] = Field(default_factory=list)
+    raw_count: int = 0
+    filtered_out_count: int = 0
+    filtered_out_sample: list[dict[str, str]] = Field(default_factory=list)
+    accepted_count: int = 0
+    articles: list[dict[str, Any]] = Field(default_factory=list)
+    error: str | None = None

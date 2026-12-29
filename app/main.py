@@ -19,6 +19,7 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from app.api.v1.api import api_router
 from app.core.config import get_settings
 from app.core.exceptions import register_exception_handlers
+from app.core.langsmith import configure_langsmith
 from app.core.logging import setup_logging
 from app.core.scheduler import start_scheduler, stop_scheduler
 from app.db.session import check_db_connection, connect_with_retry, dispose_engine
@@ -34,6 +35,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Application lifespan managing startup and shutdown tasks."""
     # ── Startup ──────────────────────────────────────────────────────
     setup_logging()
+    configure_langsmith(settings)
     logger.info(
         "Starting %s v%s [%s]",
         settings.APP_NAME,

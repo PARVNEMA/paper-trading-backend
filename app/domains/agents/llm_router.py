@@ -16,10 +16,12 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 import httpx
+from langsmith import traceable
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import select
 
 from app.core.config import Settings, get_settings
+from app.core.langsmith import ensure_langsmith_pydantic_rebuild
 from app.domains.agents.models import LLMResponseCache
 
 if TYPE_CHECKING:
@@ -244,6 +246,30 @@ def build_default_providers(settings: Settings | None = None) -> list[LLMProvide
     return providers
 
 
+ensure_langsmith_pydantic_rebuild()
+
+
+@traceable(run_type="llm", name="llm_router.generate_json")
+async def _generate_json_traced(
+    provider: LLMProviderClient,
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    timeout_seconds: float,
+    prompt_version: str,
+    schema_name: str,
+    attempt: int,
+    langsmith_extra: dict[str, Any] | None = None,
+) -> RawLLMResult:
+    """Execute one provider call as a traced LangSmith LLM span."""
+    del prompt_version, schema_name, attempt, langsmith_extra
+    return await provider.generate_json(
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        timeout_seconds=timeout_seconds,
+    )
+
+
 class LLMRouter:
     """Routes structured-output calls with caching, failover, repair retry, and budgets."""
 
@@ -393,10 +419,23 @@ class LLMRouter:
                 t0 = time.perf_counter()
                 budget.calls_used += 1
                 try:
-                    raw = await provider.generate_json(
+                    raw = await _generate_json_traced(
+                        provider,
                         system_prompt=full_system,
                         user_prompt=attempt_prompt,
                         timeout_seconds=self._settings.LLM_TIMEOUT_SECONDS,
+                        prompt_version=prompt_version,
+                        schema_name=schema_name,
+                        attempt=attempt,
+                        langsmith_extra={
+                            "metadata": {
+                                "ls_provider": provider.name,
+                                "ls_model_name": provider.model,
+                                "prompt_version": prompt_version,
+                                "schema_name": schema_name,
+                                "attempt": attempt,
+                            }
+                        },
                     )
                 except Exception as exc:
                     elapsed = int((time.perf_counter() - t0) * 1000)
