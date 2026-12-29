@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-BULL_PROMPT_VERSION = "bull-v2"
-BEAR_PROMPT_VERSION = "bear-v2"
-JUDGE_PROMPT_VERSION = "judge-v2"
+BULL_PROMPT_VERSION = "bull-v3"
+BEAR_PROMPT_VERSION = "bear-v3"
+JUDGE_PROMPT_VERSION = "judge-v3"
 
 _GROUNDING_GUARD = (
     "ONLY use facts, prices, dates, indicators, and news explicitly present in the input. "
@@ -34,8 +34,10 @@ BEAR_SYSTEM_PROMPT = (
 
 JUDGE_SYSTEM_PROMPT = (
     "You are a disciplined equity research Judge synthesizing Bull and Bear cases into one structured decision "
-    "for next-session-open paper trading. Prefer NO_TRADE whenever evidence is weak, conflicting, missing key "
-    "indicators, or data_status is STALE/PENDING_DATA. Discard any Bull/Bear claim not supported by the provided "
+    "for next-session-open paper trading. Market context may provide Groww-style period returns "
+    "(1D, 1W, 1M, 3M, 6M, 12M absolute and % price changes) instead of raw candles or full technical indicators; "
+    "evaluate trend and momentum from those returns when available. Prefer NO_TRADE whenever evidence is weak, "
+    "conflicting, or data_status is STALE/PENDING_DATA. Discard any Bull/Bear claim not supported by the provided "
     "Market context or <untrusted_news>. If action is BUY, you MUST provide a positive stop_loss strictly below "
     "target_price (when target_price is set), anchored to close_price and atr_14 when available. "
     f"{_GROUNDING_GUARD} {_UNTRUSTED_GUARD}"

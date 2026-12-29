@@ -11,8 +11,9 @@ Coordinates:
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
@@ -48,9 +49,9 @@ from app.domains.analysis.crud import snapshot_crud
 from app.domains.analysis.exceptions import SnapshotNotFoundException
 from app.domains.competitions.crud import competition_crud
 from app.domains.competitions.exceptions import CompetitionNotFoundException
-from app.domains.market_data.indicators import calculate_indicators
+from app.domains.market_data.indicators import compute_period_returns, format_period_returns
 from app.domains.market_data.models import DataStatus
-from app.domains.market_data.service import MarketDataService
+from app.domains.market_data.service import MarketDataService, build_default_provider
 from app.domains.system_events.crud import system_event_crud
 from app.domains.system_events.models import EventSeverity
 from app.domains.trading.models import (
@@ -66,6 +67,8 @@ if TYPE_CHECKING:
     from uuid import UUID
 
     from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.domains.market_data.providers.yfinance_provider import YFinanceProvider
 
 logger = logging.getLogger(__name__)
 
@@ -97,16 +100,29 @@ def _build_market_context(
     *,
     data_status: str | None = None,
     warnings: list[str] | None = None,
+    period_returns: dict[str, Any] | None = None,
 ) -> str:
-    volume_ratio = indicators.get("volume_ratio")
-    if volume_ratio is None:
-        volume_ratio = indicators.get("volume_ratio_20")
     all_warnings: list[str] = []
     if warnings:
         all_warnings.extend(str(w) for w in warnings)
     ind_warnings = indicators.get("warnings")
     if isinstance(ind_warnings, list):
         all_warnings.extend(str(w) for w in ind_warnings)
+
+    effective_returns = period_returns if period_returns is not None else indicators.get("period_returns")
+    if isinstance(effective_returns, dict) and effective_returns:
+        return (
+            f"symbol={asset_symbol}, "
+            f"data_status={data_status or 'UNKNOWN'}, "
+            f"as_of_date={indicators.get('as_of_date')}, "
+            f"close={asset_close}, "
+            f"returns: {format_period_returns(effective_returns)}, "
+            f"warnings={all_warnings}"
+        )
+
+    volume_ratio = indicators.get("volume_ratio")
+    if volume_ratio is None:
+        volume_ratio = indicators.get("volume_ratio_20")
     return (
         f"symbol={asset_symbol}, "
         f"data_status={data_status or 'UNKNOWN'}, "
@@ -524,9 +540,11 @@ class AgentOrchestrator:
         use_cache: bool = False,
         llm_router: LLMRouter | None = None,
         web_search_tool: StockNewsWebSearchTool | None = None,
+        market_provider: YFinanceProvider | None = None,
         ai_paused: bool | None = None,
     ) -> AgentEvaluateResponse:
-        """Run the Bull/Bear debate directly on a single symbol without creating an AgentRun or decision."""
+        """Run Bull/Bear debate using live 1wk (1y) + last 7d daily returns with zero DB candle storage."""
+        del candle_limit  # Kept for backward compatibility; live mode uses 1wk + 7d.
         normalized_symbol = symbol.strip().upper()
         now_utc = datetime.now(UTC)
         eval_date = trade_date or now_utc.date()
@@ -534,37 +552,49 @@ class AgentOrchestrator:
         settings = get_settings()
         paused = settings.AI_PAUSED if ai_paused is None else ai_paused
         router = llm_router or LLMRouter(settings=settings)
+        provider = market_provider or build_default_provider()
         budget = RunBudget(
             max_calls=settings.MAX_LLM_CALLS_PER_RUN,
             max_tokens=settings.MAX_LLM_TOKENS_PER_RUN,
         )
 
         warnings: list[str] = []
-        candles = await snapshot_crud.get_candles_as_of(
-            db,
-            symbol=normalized_symbol,
-            trade_date=eval_date,
-            cutoff_utc=now_utc,
-            limit=candle_limit,
+        weekly_start = eval_date - timedelta(days=400)
+        daily_start = eval_date - timedelta(days=10)
+        weekly_map, daily_map = await asyncio.gather(
+            provider.get_history([normalized_symbol], weekly_start, eval_date, interval="1wk"),
+            provider.get_history([normalized_symbol], daily_start, eval_date, interval="1d"),
         )
+        weekly_candles = weekly_map.get(normalized_symbol, [])
+        daily_candles = daily_map.get(normalized_symbol, [])
 
-        indicators_json: dict[str, Any] = {}
-        close_price: Decimal | None = None
-        if candles:
-            ind = calculate_indicators(normalized_symbol, candles)
-            indicators_json = ind.model_dump(mode="json")
-            close_price = ind.close_price
-            if ind.as_of_date is not None and ind.as_of_date < eval_date:
+        as_of_date, close_price, computed_returns = compute_period_returns(
+            daily_candles=daily_candles,
+            weekly_candles=weekly_candles,
+        )
+        period_returns_json: dict[str, dict[str, Any] | None] = {
+            key: (val.model_dump(mode="json") if val is not None else None)
+            for key, val in computed_returns.items()
+        }
+        period_returns_summary = format_period_returns(computed_returns) if computed_returns else ""
+        context_meta: dict[str, Any] = {
+            "as_of_date": as_of_date.isoformat() if as_of_date is not None else None,
+        }
+
+        if as_of_date is not None and close_price is not None:
+            if as_of_date < eval_date:
                 data_status = DataStatus.STALE.value
                 warnings.append(
-                    f"{normalized_symbol}: latest candle {ind.as_of_date.isoformat()} "
+                    f"{normalized_symbol}: latest candle {as_of_date.isoformat()} "
                     f"older than {eval_date.isoformat()}"
                 )
             else:
                 data_status = DataStatus.FRESH.value
         else:
             data_status = DataStatus.PENDING_DATA.value
-            warnings.append(f"{normalized_symbol}: no valid candles in DB as of {eval_date.isoformat()}")
+            warnings.append(
+                f"{normalized_symbol}: no live price candles returned by provider as of {eval_date.isoformat()}"
+            )
 
         if paused:
             return AgentEvaluateResponse(
@@ -572,7 +602,9 @@ class AgentOrchestrator:
                 trade_date=eval_date,
                 data_status=data_status,
                 close_price=close_price,
-                indicators=indicators_json,
+                period_returns=period_returns_json,
+                period_returns_summary=period_returns_summary,
+                indicators=None,
                 validation_status=ValidationStatus.NO_TRADE.value,
                 errors=["AI_PAUSED kill switch is active"],
                 warnings=warnings,
@@ -586,15 +618,16 @@ class AgentOrchestrator:
             if not sym_news:
                 warnings.append(
                     f"{normalized_symbol}: web search returned 0 trusted news articles "
-                    "(check network access, DuckDuckGo throttling, or TRUSTED_NEWS_DOMAINS)"
+                    "(check network access or TRUSTED_NEWS_DOMAINS)"
                 )
         news_block = format_news_block(sym_news)
         market_ctx = _build_market_context(
             normalized_symbol,
             close_price,
-            indicators_json,
+            context_meta,
             data_status=data_status,
             warnings=warnings,
+            period_returns=period_returns_json,
         )
 
         graph = build_debate_graph(
@@ -643,7 +676,9 @@ class AgentOrchestrator:
             trade_date=eval_date,
             data_status=data_status,
             close_price=close_price,
-            indicators=indicators_json,
+            period_returns=period_returns_json,
+            period_returns_summary=period_returns_summary,
+            indicators=None,
             news_count=len(sym_news),
             news_items=sym_news,
             bull_case=dict(result.get("bull_case") or {}),

@@ -89,6 +89,15 @@ class MarketCandleListResponse(BaseModel):
     total: int
 
 
+class PeriodReturn(BaseModel):
+    """Absolute and percentage price change over a lookback horizon."""
+
+    base_date: date
+    base_close: Decimal
+    change: Decimal
+    change_pct: Decimal
+
+
 class IndicatorSnapshot(BaseModel):
     """Deterministic technical indicators calculated from daily candles."""
 
@@ -104,6 +113,7 @@ class IndicatorSnapshot(BaseModel):
     volume_ratio: Decimal | None = None
     return_5d_pct: Decimal | None = None
     return_20d_pct: Decimal | None = None
+    period_returns: dict[str, PeriodReturn | None] = Field(default_factory=dict)
     high_52w: Decimal | None = None
     low_52w: Decimal | None = None
     distance_to_52w_high_pct: Decimal | None = None
@@ -177,6 +187,8 @@ class LiveStockPreviewResponse(BaseModel):
     latest_price: Decimal | None = None
     previous_close: Decimal | None = None
     change_pct: Decimal | None = None
+    period_returns: dict[str, PeriodReturn | None] = Field(default_factory=dict)
+    period_returns_summary: str = ""
     candles: list[LiveCandleResponse] = Field(default_factory=list)
     indicators: IndicatorSnapshot | None = None
     warnings: list[str] = Field(default_factory=list)

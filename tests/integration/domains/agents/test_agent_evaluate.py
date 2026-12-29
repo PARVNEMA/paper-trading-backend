@@ -16,7 +16,9 @@ from app.domains.agents.models import AgentRun, ValidationStatus
 from app.domains.agents.schemas import AgentEvaluateResponse, AgentNewsTestResponse
 from app.domains.agents.service import agent_orchestrator
 from app.domains.agents.tools.web_search import StockNewsWebSearchTool, compute_result_id
+from app.domains.market_data.indicators import compute_period_returns, format_period_returns
 from app.domains.market_data.models import DataStatus, MarketCandle, Stock
+from app.domains.market_data.providers.base import CandleData
 
 if TYPE_CHECKING:
     from httpx import AsyncClient
@@ -82,30 +84,111 @@ class _FakeDebateProvider:
         )
 
 
+class _FakeMarketProvider:
+    def __init__(
+        self,
+        *,
+        weekly_candles: list[CandleData] | None = None,
+        daily_candles: list[CandleData] | None = None,
+    ) -> None:
+        self.weekly_candles = weekly_candles or []
+        self.daily_candles = daily_candles or []
+        self.calls: list[tuple[str, date, date]] = []
+
+    async def get_history(
+        self,
+        symbols: list[str],
+        start: date,
+        end: date,
+        *,
+        interval: str = "1d",
+    ) -> dict[str, list[CandleData]]:
+        self.calls.append((interval, start, end))
+        sym = symbols[0]
+        if interval == "1wk":
+            return {sym: list(self.weekly_candles)}
+        return {sym: list(self.daily_candles)}
+
+
+def _make_candle(symbol: str, candle_date: date, close: str, *, interval: str = "1d") -> CandleData:
+    price = Decimal(close)
+    return CandleData(
+        symbol=symbol,
+        candle_date=candle_date,
+        open_price=price,
+        high_price=price + Decimal("5.00"),
+        low_price=price - Decimal("5.00"),
+        close_price=price,
+        adj_close=price,
+        volume=100_000,
+        interval=interval,
+    )
+
+
+def test_compute_and_format_period_returns() -> None:
+    latest = date(2026, 12, 29)
+    daily = [
+        _make_candle("TCS.NS", latest - timedelta(days=3), "2490.00"),
+        _make_candle("TCS.NS", latest - timedelta(days=1), "2480.00"),
+        _make_candle("TCS.NS", latest, "2500.00"),
+    ]
+    weekly = [
+        _make_candle("TCS.NS", latest - timedelta(days=370), "2000.00", interval="1wk"),
+        _make_candle("TCS.NS", latest - timedelta(days=185), "2200.00", interval="1wk"),
+        _make_candle("TCS.NS", latest - timedelta(days=95), "2400.00", interval="1wk"),
+        _make_candle("TCS.NS", latest - timedelta(days=32), "2600.00", interval="1wk"),
+        _make_candle("TCS.NS", latest - timedelta(days=8), "2450.00", interval="1wk"),
+    ]
+    as_of_date, close_price, returns = compute_period_returns(daily_candles=daily, weekly_candles=weekly)
+
+    assert as_of_date == latest
+    assert close_price == Decimal("2500.0000")
+    assert returns["1d"] is not None and returns["1d"].change == Decimal("20.00")
+    assert returns["1w"] is not None and returns["1w"].change == Decimal("50.00")
+    assert returns["1m"] is not None and returns["1m"].change == Decimal("-100.00")
+    assert returns["3m"] is not None and returns["3m"].change == Decimal("100.00")
+    assert returns["6m"] is not None and returns["6m"].change == Decimal("300.00")
+    assert returns["12m"] is not None and returns["12m"].change == Decimal("500.00")
+
+    formatted = format_period_returns(returns)
+    assert "1D=+20.00 (+0.81%)" in formatted
+    assert "1M=-100.00 (-3.85%)" in formatted
+    assert "12M=+500.00 (+25.00%)" in formatted
+
+
+def test_compute_period_returns_short_history_returns_none_for_missing_horizons() -> None:
+    latest = date(2026, 12, 29)
+    daily = [
+        _make_candle("NEW.NS", latest - timedelta(days=1), "100.00"),
+        _make_candle("NEW.NS", latest, "105.00"),
+    ]
+    weekly = [_make_candle("NEW.NS", latest - timedelta(days=10), "95.00", interval="1wk")]
+    _, _, returns = compute_period_returns(daily_candles=daily, weekly_candles=weekly)
+
+    assert returns["1d"] is not None and returns["1d"].change == Decimal("5.00")
+    assert returns["1w"] is not None and returns["1w"].change == Decimal("10.00")
+    assert returns["1m"] is None
+    assert returns["3m"] is None
+    assert returns["6m"] is None
+    assert returns["12m"] is None
+    assert "12M=n/a" in format_period_returns(returns)
+
+
 @pytest.mark.asyncio
-async def test_evaluate_symbol_with_candles_is_stateless(db_session: AsyncSession) -> None:
-    db_session.add(Stock(symbol="TCS.NS", company_name="Tata Consultancy Services", sector="IT", is_active=True))
-    now = datetime.now(UTC)
-    start = now.date() - timedelta(days=30)
-    for i in range(30):
-        d = start + timedelta(days=i)
-        base = Decimal("4000.00") + Decimal(i * 5)
-        db_session.add(
-            MarketCandle(
-                provider="yfinance",
-                symbol="TCS.NS",
-                interval="1d",
-                candle_date=d,
-                open_price=base,
-                high_price=base + Decimal("20.00"),
-                low_price=base - Decimal("10.00"),
-                close_price=base + Decimal("10.00"),
-                volume=1_000_000 + i * 10_000,
-                is_valid=True,
-                fetched_at=now - timedelta(minutes=5),
-            )
-        )
-    await db_session.commit()
+async def test_evaluate_symbol_with_live_1wk_and_7d_is_stateless(db_session: AsyncSession) -> None:
+    today = datetime.now(UTC).date()
+    weekly = [
+        _make_candle("TCS.NS", today - timedelta(days=370), "2000.00", interval="1wk"),
+        _make_candle("TCS.NS", today - timedelta(days=185), "2200.00", interval="1wk"),
+        _make_candle("TCS.NS", today - timedelta(days=95), "2350.00", interval="1wk"),
+        _make_candle("TCS.NS", today - timedelta(days=35), "2400.00", interval="1wk"),
+        _make_candle("TCS.NS", today - timedelta(days=8), "2450.00", interval="1wk"),
+    ]
+    daily = [
+        _make_candle("TCS.NS", today - timedelta(days=1), "2480.00"),
+        _make_candle("TCS.NS", today, "2500.00"),
+    ]
+    market_provider = _FakeMarketProvider(weekly_candles=weekly, daily_candles=daily)
 
     url = "https://economictimes.indiatimes.com/tcs-deal"
     news_id = compute_result_id(url)
@@ -114,17 +197,24 @@ async def test_evaluate_symbol_with_candles_is_stateless(db_session: AsyncSessio
     res = await agent_orchestrator.evaluate_symbol(
         db_session,
         symbol="tcs.ns",
-        trade_date=now.date(),
+        trade_date=today,
         fetch_news=True,
         use_cache=False,
         llm_router=LLMRouter(providers=[fake_provider]),
         web_search_tool=StockNewsWebSearchTool(provider=_FakeSearchProvider(url=url)),
+        market_provider=market_provider,  # type: ignore[arg-type]
         ai_paused=False,
     )
 
     assert res.symbol == "TCS.NS"
-    assert res.data_status in {DataStatus.FRESH.value, DataStatus.STALE.value}
-    assert res.close_price is not None
+    assert res.data_status == DataStatus.FRESH.value
+    assert res.close_price == Decimal("2500.0000")
+    assert set(res.period_returns.keys()) == {"1d", "1w", "1m", "3m", "6m", "12m"}
+    assert res.period_returns["1d"] is not None
+    assert res.period_returns["12m"] is not None
+    assert "1D=" in res.period_returns_summary
+    assert res.indicators is None
+    assert {interval for interval, _, _ in market_provider.calls} == {"1wk", "1d"}
     assert res.news_count == 1
     assert res.validation_status == ValidationStatus.VALID.value
     assert res.decision["action"] == "BUY"
@@ -132,9 +222,10 @@ async def test_evaluate_symbol_with_candles_is_stateless(db_session: AsyncSessio
     assert res.llm_calls_count == 3
     assert fake_provider.calls == 3
 
-    # Confirm no AgentRun rows were persisted.
-    runs = (await db_session.execute(select(AgentRun))).scalars().all()
-    assert runs == []
+    # Confirm zero Stock, MarketCandle, or AgentRun rows were persisted.
+    assert (await db_session.execute(select(AgentRun))).scalars().all() == []
+    assert (await db_session.execute(select(Stock))).scalars().all() == []
+    assert (await db_session.execute(select(MarketCandle))).scalars().all() == []
 
 
 @pytest.mark.asyncio
@@ -142,6 +233,7 @@ async def test_evaluate_symbol_without_candles_warns_and_still_runs(db_session: 
     url = "https://economictimes.indiatimes.com/infy-update"
     news_id = compute_result_id(url)
     fake_provider = _FakeDebateProvider(news_id=news_id)
+    empty_market = _FakeMarketProvider()
 
     res = await agent_orchestrator.evaluate_symbol(
         db_session,
@@ -151,24 +243,28 @@ async def test_evaluate_symbol_without_candles_warns_and_still_runs(db_session: 
         use_cache=False,
         llm_router=LLMRouter(providers=[fake_provider]),
         web_search_tool=StockNewsWebSearchTool(provider=_FakeSearchProvider(url=url)),
+        market_provider=empty_market,  # type: ignore[arg-type]
         ai_paused=False,
     )
 
     assert res.symbol == "INFY.NS"
     assert res.data_status == DataStatus.PENDING_DATA.value
     assert res.close_price is None
-    assert any("no valid candles" in w for w in res.warnings)
+    assert res.period_returns == {}
+    assert any("no live price candles" in w for w in res.warnings)
     assert res.llm_calls_count == 3
 
 
 @pytest.mark.asyncio
 async def test_evaluate_symbol_respects_ai_paused(db_session: AsyncSession) -> None:
     fake_provider = _FakeDebateProvider(news_id="web-1")
+    empty_market = _FakeMarketProvider()
     res = await agent_orchestrator.evaluate_symbol(
         db_session,
         symbol="RELIANCE.NS",
         fetch_news=False,
         llm_router=LLMRouter(providers=[fake_provider]),
+        market_provider=empty_market,  # type: ignore[arg-type]
         ai_paused=True,
     )
 

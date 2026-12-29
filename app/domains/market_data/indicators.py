@@ -13,11 +13,19 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
-from typing import Protocol
+from typing import Any, Protocol
 
-from app.domains.market_data.schemas import IndicatorSnapshot
+from app.domains.market_data.schemas import IndicatorSnapshot, PeriodReturn
+
+_PERIOD_HORIZONS: tuple[tuple[str, int], ...] = (
+    ("1w", 7),
+    ("1m", 30),
+    ("3m", 90),
+    ("6m", 180),
+    ("12m", 365),
+)
 
 _TWO_DP = Decimal("0.01")
 _FOUR_DP = Decimal("0.0001")
@@ -122,6 +130,96 @@ def _compute_return_pct(closes: list[Decimal], lookback: int) -> Decimal | None:
     if base <= 0:
         return None
     return (((closes[-1] - base) / base) * _HUNDRED).quantize(_TWO_DP)
+
+
+def _build_period_return(latest_close: Decimal, base_date: date, base_close: Decimal) -> PeriodReturn | None:
+    if base_close <= 0:
+        return None
+    change = (latest_close - base_close).quantize(_TWO_DP)
+    change_pct = (((latest_close - base_close) / base_close) * _HUNDRED).quantize(_TWO_DP)
+    return PeriodReturn(
+        base_date=base_date,
+        base_close=base_close.quantize(_TWO_DP),
+        change=change,
+        change_pct=change_pct,
+    )
+
+
+def compute_period_returns(
+    daily_candles: Sequence[CandleLike],
+    weekly_candles: Sequence[CandleLike] | None = None,
+) -> tuple[date | None, Decimal | None, dict[str, PeriodReturn | None]]:
+    """Compute Groww-style 1D/1W/1M/3M/6M/12M returns from daily + weekly candles.
+
+    ``1d`` uses the previous trading day close from ``daily_candles``.
+    ``1w``-``12m`` pick the latest candle on or before ``latest_date - timedelta(days=N)``
+    from the combined series (daily preferred over weekly on matching dates).
+    """
+    daily_ordered = sorted(daily_candles, key=lambda c: c.candle_date)
+    weekly_ordered = sorted(weekly_candles, key=lambda c: c.candle_date) if weekly_candles else []
+
+    if not daily_ordered and not weekly_ordered:
+        return None, None, {}
+
+    latest_candle = daily_ordered[-1] if daily_ordered else weekly_ordered[-1]
+    latest_date = latest_candle.candle_date
+    latest_close = latest_candle.close_price
+
+    results: dict[str, PeriodReturn | None] = {}
+    if len(daily_ordered) >= 2:
+        prev_daily = daily_ordered[-2]
+        results["1d"] = _build_period_return(latest_close, prev_daily.candle_date, prev_daily.close_price)
+    else:
+        results["1d"] = None
+
+    by_date: dict[date, Decimal] = {}
+    for c in weekly_ordered:
+        by_date[c.candle_date] = c.close_price
+    for c in daily_ordered:
+        by_date[c.candle_date] = c.close_price
+    combined_dates = sorted(by_date)
+
+    for label, days in _PERIOD_HORIZONS:
+        target_date = latest_date - timedelta(days=days)
+        candidate_date: date | None = None
+        for d in combined_dates:
+            if d <= target_date:
+                candidate_date = d
+            else:
+                break
+        if candidate_date is None:
+            results[label] = None
+        else:
+            results[label] = _build_period_return(latest_close, candidate_date, by_date[candidate_date])
+
+    return latest_date, latest_close.quantize(_FOUR_DP), results
+
+
+def format_period_returns(period_returns: dict[str, Any]) -> str:
+    """Render Groww-style period returns as a compact token-efficient line."""
+    labels = ("1d", "1w", "1m", "3m", "6m", "12m")
+    parts: list[str] = []
+    for label in labels:
+        item = period_returns.get(label)
+        if not item:
+            parts.append(f"{label.upper()}=n/a")
+            continue
+        if isinstance(item, PeriodReturn):
+            change = item.change
+            change_pct = item.change_pct
+        elif isinstance(item, dict):
+            raw_change = item.get("change")
+            raw_pct = item.get("change_pct")
+            if raw_change is None or raw_pct is None:
+                parts.append(f"{label.upper()}=n/a")
+                continue
+            change = Decimal(str(raw_change))
+            change_pct = Decimal(str(raw_pct))
+        else:
+            parts.append(f"{label.upper()}=n/a")
+            continue
+        parts.append(f"{label.upper()}={change:+.2f} ({change_pct:+.2f}%)")
+    return ", ".join(parts)
 
 
 def calculate_indicators(symbol: str, candles: Sequence[CandleLike]) -> IndicatorSnapshot:

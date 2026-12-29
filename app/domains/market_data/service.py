@@ -5,6 +5,7 @@ Note: NO ``fastapi`` imports are allowed in this module.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import date, timedelta
 from decimal import Decimal
@@ -14,7 +15,11 @@ from app.core.clock import Clock, SystemClock
 from app.core.config import get_settings
 from app.core.market_calendar import is_trading_day
 from app.domains.market_data.crud import calendar_crud, candle_crud, nifty50_quote_crud, stock_crud
-from app.domains.market_data.indicators import calculate_indicators
+from app.domains.market_data.indicators import (
+    calculate_indicators,
+    compute_period_returns,
+    format_period_returns,
+)
 from app.domains.market_data.models import (
     DataStatus,
     MarketCalendarDay,
@@ -524,9 +529,21 @@ class MarketDataService:
         effective_start = effective_end - timedelta(days=days)
         seed = get_seed_stock(normalized)
 
-        raw = await self.provider.get_daily_history([normalized], effective_start, effective_end)
-        candles = raw.get(normalized, [])
-        if not candles:
+        weekly_candles = []
+        if hasattr(self.provider, "get_history"):
+            weekly_start = effective_end - timedelta(days=400)
+            daily_start = effective_end - timedelta(days=10)
+            weekly_map, daily_map = await asyncio.gather(
+                self.provider.get_history([normalized], weekly_start, effective_end, interval="1wk"),
+                self.provider.get_history([normalized], daily_start, effective_end, interval="1d"),
+            )
+            weekly_candles = weekly_map.get(normalized, [])
+            candles = daily_map.get(normalized, [])
+        else:
+            raw = await self.provider.get_daily_history([normalized], effective_start, effective_end)
+            candles = raw.get(normalized, [])
+
+        if not candles and not weekly_candles:
             return LiveStockPreviewResponse(
                 symbol=normalized,
                 company_name=seed.company_name if seed is not None else None,
@@ -537,7 +554,13 @@ class MarketDataService:
                 fetched_at=now_utc,
             )
 
-        latest = candles[-1]
+        as_of_date, latest_close, period_returns = compute_period_returns(
+            daily_candles=candles,
+            weekly_candles=weekly_candles,
+        )
+        period_returns_summary = format_period_returns(period_returns)
+
+        latest = candles[-1] if candles else weekly_candles[-1]
         prev = candles[-2] if len(candles) >= 2 else None
         change_pct: Decimal | None = None
         if prev is not None and prev.close_price > 0:
@@ -545,7 +568,40 @@ class MarketDataService:
                 Decimal("0.01")
             )
 
+        if hasattr(self.provider, "get_history"):
+            return LiveStockPreviewResponse(
+                symbol=normalized,
+                company_name=seed.company_name if seed is not None else None,
+                sector=seed.sector if seed is not None else None,
+                provider=self.provider.provider_name,
+                days=days,
+                latest_price=latest.close_price,
+                previous_close=prev.close_price if prev is not None else None,
+                change_pct=change_pct,
+                period_returns=period_returns,
+                period_returns_summary=period_returns_summary,
+                candles=[
+                    LiveCandleResponse(
+                        candle_date=c.candle_date,
+                        open_price=c.open_price,
+                        high_price=c.high_price,
+                        low_price=c.low_price,
+                        close_price=c.close_price,
+                        adj_close=c.adj_close,
+                        volume=c.volume,
+                    )
+                    for c in candles
+                ],
+                indicators=None,
+                warnings=[],
+                fetched_at=now_utc,
+            )
+
         indicators = calculate_indicators(normalized, candles)
+        if indicators.as_of_date is None:
+            indicators.as_of_date = as_of_date
+        if indicators.close_price is None:
+            indicators.close_price = latest_close
         return LiveStockPreviewResponse(
             symbol=normalized,
             company_name=seed.company_name if seed is not None else None,
@@ -555,6 +611,8 @@ class MarketDataService:
             latest_price=latest.close_price,
             previous_close=prev.close_price if prev is not None else None,
             change_pct=change_pct,
+            period_returns=period_returns,
+            period_returns_summary=period_returns_summary,
             candles=[
                 LiveCandleResponse(
                     candle_date=c.candle_date,

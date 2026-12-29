@@ -82,7 +82,13 @@ def _extract_symbol_frame(df: Any, symbol: str, batch_len: int) -> Any | None:
     return None
 
 
-def _parse_frame_to_candles(frame: Any, symbol: str, provider_name: str) -> list[CandleData]:
+def _parse_frame_to_candles(
+    frame: Any,
+    symbol: str,
+    provider_name: str,
+    *,
+    interval: str = "1d",
+) -> list[CandleData]:
     """Convert a single-symbol OHLCV DataFrame into ``list[CandleData]``."""
     candles: list[CandleData] = []
     if frame is None or getattr(frame, "empty", True):
@@ -122,7 +128,7 @@ def _parse_frame_to_candles(frame: Any, symbol: str, provider_name: str) -> list
                 dividends=dividends,
                 stock_splits=stock_splits,
                 provider=provider_name,
-                interval="1d",
+                interval=interval,
             )
         )
 
@@ -130,7 +136,13 @@ def _parse_frame_to_candles(frame: Any, symbol: str, provider_name: str) -> list
     return candles
 
 
-def _sync_yf_download(symbols: list[str], start: date, end_exclusive: date) -> Any:
+def _sync_yf_download(
+    symbols: list[str],
+    start: date,
+    end_exclusive: date,
+    *,
+    interval: str = "1d",
+) -> Any:
     """Synchronous yfinance batch download executed inside ``asyncio.to_thread``."""
     import yfinance as yf
 
@@ -138,7 +150,7 @@ def _sync_yf_download(symbols: list[str], start: date, end_exclusive: date) -> A
         tickers=symbols if len(symbols) > 1 else symbols[0],
         start=start.isoformat(),
         end=end_exclusive.isoformat(),
-        interval="1d",
+        interval=interval,
         auto_adjust=False,
         actions=True,
         threads=False,
@@ -198,6 +210,8 @@ class YFinanceProvider:
         batch: list[str],
         start: date,
         end: date,
+        *,
+        interval: str = "1d",
     ) -> dict[str, list[CandleData]]:
         """Download a batch with retries and exponential backoff."""
         end_exclusive = end + timedelta(days=1)
@@ -205,7 +219,16 @@ class YFinanceProvider:
 
         for attempt in range(1, self.max_retries + 1):
             try:
-                raw_df = await asyncio.to_thread(_sync_yf_download, batch, start, end_exclusive)
+                if interval == "1d":
+                    raw_df = await asyncio.to_thread(_sync_yf_download, batch, start, end_exclusive)
+                else:
+                    raw_df = await asyncio.to_thread(
+                        _sync_yf_download,
+                        batch,
+                        start,
+                        end_exclusive,
+                        interval=interval,
+                    )
                 if raw_df is None or getattr(raw_df, "empty", True):
                     logger.warning(
                         "Empty dataframe from yfinance for batch %s (attempt %d/%d)",
@@ -223,7 +246,7 @@ class YFinanceProvider:
                 result: dict[str, list[CandleData]] = {}
                 for symbol in batch:
                     frame = _extract_symbol_frame(raw_df, symbol, len(batch))
-                    candles = _parse_frame_to_candles(frame, symbol, self.provider_name)
+                    candles = _parse_frame_to_candles(frame, symbol, self.provider_name, interval=interval)
                     if candles:
                         self._record_success(symbol)
                     else:
@@ -247,13 +270,15 @@ class YFinanceProvider:
             self._record_failure(symbol)
         return {symbol: [] for symbol in batch}
 
-    async def get_daily_history(
+    async def get_history(
         self,
         symbols: list[str],
         start: date,
         end: date,
+        *,
+        interval: str = "1d",
     ) -> dict[str, list[CandleData]]:
-        """Fetch daily OHLCV candles for ``symbols`` in rate-limited batches."""
+        """Fetch OHLCV candles for ``symbols`` at ``interval`` in rate-limited batches."""
         if not symbols or start > end:
             return {}
 
@@ -267,10 +292,19 @@ class YFinanceProvider:
                 active_symbols.append(symbol)
 
         for batch in _chunk_symbols(active_symbols, self.batch_size):
-            batch_result = await self._download_batch_with_retry(batch, start, end)
+            batch_result = await self._download_batch_with_retry(batch, start, end, interval=interval)
             results.update(batch_result)
 
         return results
+
+    async def get_daily_history(
+        self,
+        symbols: list[str],
+        start: date,
+        end: date,
+    ) -> dict[str, list[CandleData]]:
+        """Fetch daily OHLCV candles for ``symbols`` in rate-limited batches."""
+        return await self.get_history(symbols, start, end, interval="1d")
 
     async def get_benchmark_history(
         self,

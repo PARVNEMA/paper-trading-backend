@@ -271,10 +271,103 @@ async def test_market_live_stock_preview_does_not_persist(client: AsyncClient) -
         assert len(data["candles"]) == 60
         assert data["indicators"] is not None
         assert data["indicators"]["rsi_14"] is not None
+        assert set(data["period_returns"].keys()) == {"1d", "1w", "1m", "3m", "6m", "12m"}
+        assert "1D=" in data["period_returns_summary"]
 
         # Confirm zero DB writes happened
         db_check = await client.get("/api/v1/market/stocks/HDFCBANK.NS")
         assert db_check.status_code == 404
+    finally:
+        market_data_controller.service.provider = original_provider
+
+
+@pytest.mark.asyncio
+async def test_market_live_stock_preview_uses_weekly_and_daily_history(client: AsyncClient) -> None:
+    from datetime import date, timedelta
+
+    from app.domains.market_data.providers.base import CandleData
+
+    class _WeeklyDailyFakeProvider:
+        provider_name = "fake-yf"
+
+        def __init__(self) -> None:
+            self.intervals: list[str] = []
+
+        async def get_history(
+            self,
+            symbols: list[str],
+            start: date,
+            end: date,
+            *,
+            interval: str = "1d",
+        ) -> dict[str, list[CandleData]]:
+            self.intervals.append(interval)
+            sym = symbols[0]
+            if interval == "1wk":
+                return {
+                    sym: [
+                        CandleData(
+                            symbol=sym,
+                            candle_date=end - timedelta(days=days_ago),
+                            open_price=price,
+                            high_price=price + Decimal("5"),
+                            low_price=price - Decimal("5"),
+                            close_price=price,
+                            adj_close=price,
+                            volume=100_000,
+                            interval="1wk",
+                        )
+                        for days_ago, price in (
+                            (370, Decimal("100.00")),
+                            (185, Decimal("110.00")),
+                            (95, Decimal("120.00")),
+                            (32, Decimal("130.00")),
+                            (8, Decimal("140.00")),
+                        )
+                    ]
+                }
+            return {
+                sym: [
+                    CandleData(
+                        symbol=sym,
+                        candle_date=end - timedelta(days=1),
+                        open_price=Decimal("145.00"),
+                        high_price=Decimal("148.00"),
+                        low_price=Decimal("144.00"),
+                        close_price=Decimal("145.00"),
+                        adj_close=Decimal("145.00"),
+                        volume=120_000,
+                        interval="1d",
+                    ),
+                    CandleData(
+                        symbol=sym,
+                        candle_date=end,
+                        open_price=Decimal("150.00"),
+                        high_price=Decimal("152.00"),
+                        low_price=Decimal("149.00"),
+                        close_price=Decimal("150.00"),
+                        adj_close=Decimal("150.00"),
+                        volume=150_000,
+                        interval="1d",
+                    ),
+                ]
+            }
+
+    fake = _WeeklyDailyFakeProvider()
+    original_provider = market_data_controller.service.provider
+    market_data_controller.service.provider = fake  # type: ignore[assignment]
+    try:
+        resp = await client.get("/api/v1/market/stocks/ETERNAL.NS/live")
+        assert resp.status_code == 200
+        data = resp.json()["data"]
+        assert set(fake.intervals) == {"1wk", "1d"}
+        assert data["symbol"] == "ETERNAL.NS"
+        assert data["latest_price"] == "150.00"
+        assert data["period_returns"]["1d"]["change"] == "5.00"
+        assert data["period_returns"]["12m"]["change"] == "50.00"
+        assert "1D=+5.00" in data["period_returns_summary"]
+        assert "12M=+50.00 (+50.00%)" in data["period_returns_summary"]
+        assert len(data["candles"]) == 2
     finally:
         market_data_controller.service.provider = original_provider
 

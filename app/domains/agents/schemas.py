@@ -221,9 +221,14 @@ class AgentEvaluateRequest(BaseModel):
     symbol: str = Field(..., min_length=1, max_length=32, description="Ticker symbol to evaluate, e.g. TCS.NS.")
     trade_date: date | None = Field(
         default=None,
-        description="Optional date for DB candle lookup (defaults to current UTC date).",
+        description="Optional end date for live price-history fetch (defaults to current UTC date).",
     )
-    candle_limit: int = Field(default=300, ge=20, le=1000)
+    candle_limit: int = Field(
+        default=300,
+        ge=20,
+        le=1000,
+        description="Unused in live 1wk+7d mode (kept for backward compatibility).",
+    )
     fetch_news: bool = Field(
         default=True,
         description="When true, fetches live stock news via the web search tool.",
@@ -258,7 +263,9 @@ class AgentEvaluateResponse(BaseModel):
     trade_date: date
     data_status: str
     close_price: Decimal | None = None
-    indicators: dict[str, Any] = Field(default_factory=dict)
+    period_returns: dict[str, dict[str, Any] | None] = Field(default_factory=dict)
+    period_returns_summary: str = ""
+    indicators: dict[str, Any] | None = None
     news_count: int = 0
     news_items: list[dict[str, Any]] = Field(default_factory=list)
     bull_case: dict[str, Any] = Field(default_factory=dict)
