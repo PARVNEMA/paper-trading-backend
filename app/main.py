@@ -15,6 +15,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from scalar_fastapi import Theme, add_scalar_reference
 
 from app.api.v1.api import api_router
 from app.core.config import get_settings
@@ -25,7 +26,7 @@ from app.core.scheduler import start_scheduler, stop_scheduler
 from app.db.session import check_db_connection, connect_with_retry, dispose_engine
 from app.middlewares.logging import RequestLoggingMiddleware
 from app.schemas.common import ApiResponse, HealthResponse, MessageResponse
-from scalar_fastapi import Theme, add_scalar_reference
+
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
