@@ -77,7 +77,7 @@ class Settings(BaseSettings):
     # ── Web Search Tool for AI (Trusted Stock News Domains) ──────────────
     WEB_SEARCH_ENABLED: bool = True
     WEB_SEARCH_TIMEOUT_SECONDS: float = 20.0
-    WEB_SEARCH_MAX_RESULTS: int = 5
+    WEB_SEARCH_MAX_RESULTS: int = 3
     TRUSTED_NEWS_DOMAINS: list[str] = [
         "economictimes.indiatimes.com",
         "moneycontrol.com",
@@ -92,6 +92,19 @@ class Settings(BaseSettings):
     # ── LLM Router & Agents (Phase 4) ────────────────────────────────────
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-2.5-flash"
+    GEMINI_DECISION_MODEL: str = "gemini-decision-2"
+    GEMINI_DECISION_API_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta"
+    GEMINI_DECISION_TIMEOUT_SECONDS: float = 15.0
+    DECISION_MAX_RED_FLAG_PROB: float = 0.35
+    DECISION_MAX_VIOLATION_PROB: float = 0.35
+    DECISION_MIN_TREND_ALIGNED_PROB: float = 0.50
+    DECISION_MIN_VERDICT_CONFIDENCE: float = 0.55
+    DECISION_MAX_INSUFFICIENT_DATA_PROB: float = 0.35
+    DECISION_MIN_SETUP_QUALITY_SCORE: float = 2.5
+    DECISION_MIN_RISK_REWARD_SCORE: float = 1.5
+    DECISION_MIN_NEWS_SENTIMENT_SCORE: float = 2.0
+    DECISION_DEFAULT_STOP_LOSS_PCT: float = 0.03
+    DECISION_DEFAULT_TARGET_PCT: float = 0.06
     GROQ_API_KEY: str = ""
     GROQ_MODEL: str = "llama-3.3-70b-versatile"
     OLLAMA_BASE_URL: str = ""
@@ -122,10 +135,7 @@ class Settings(BaseSettings):
     def validate_database_url(cls, v: str) -> str:
         """Ensure the database URL uses an async driver."""
         if v and not v.startswith("postgresql+asyncpg://"):
-            raise ValueError(
-                "DATABASE_URL must use the asyncpg driver "
-                "(postgresql+asyncpg://...)"
-            )
+            raise ValueError("DATABASE_URL must use the asyncpg driver " "(postgresql+asyncpg://...)")
         return v
 
 

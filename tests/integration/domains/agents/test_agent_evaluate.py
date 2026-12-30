@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from sqlalchemy import select
 
+from app.domains.agents.gemini_decision_service import GeminiDecisionService
 from app.domains.agents.llm_router import LLMRouter, RawLLMResult
 from app.domains.agents.models import AgentRun, ValidationStatus
 from app.domains.agents.schemas import AgentEvaluateResponse, AgentNewsTestResponse
@@ -82,6 +83,35 @@ class _FakeDebateProvider:
             tokens_in=80,
             tokens_out=40,
         )
+
+
+class _FakeDecisionsTransport:
+    async def post_decision(
+        self,
+        *,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, object],
+        timeout_seconds: float,
+    ) -> dict[str, object]:
+        del url, headers, payload, timeout_seconds
+        return {
+            "answers": {
+                "has_red_flags": {"type": "noul", "noul": 0.05, "confidence": 0.95},
+                "violates_strategy_rules": {"type": "noul", "noul": 0.05, "confidence": 0.95},
+                "trend_aligned": {"type": "noul", "noul": 0.85, "confidence": 0.85},
+                "news_sentiment": {"type": "score", "score": 3.3, "confidence": 0.8},
+                "setup_quality": {"type": "score", "score": 3.5, "confidence": 0.85},
+                "risk_reward_clarity": {"type": "score", "score": 2.4, "confidence": 0.8},
+                "verdict": {
+                    "type": "choice",
+                    "choice": "buy",
+                    "probabilities": {"buy": 0.78, "hold": 0.14, "sell": 0.04, "insufficient_data": 0.04},
+                    "confidence": 0.78,
+                },
+            },
+            "usage": {"total_input_tokens": 300, "total_output_tokens": 0, "total_tokens": 300},
+        }
 
 
 class _FakeMarketProvider:
@@ -201,6 +231,7 @@ async def test_evaluate_symbol_with_live_1wk_and_7d_is_stateless(db_session: Asy
         fetch_news=True,
         use_cache=False,
         llm_router=LLMRouter(providers=[fake_provider]),
+        decision_service=GeminiDecisionService(api_key="test-key", transport=_FakeDecisionsTransport()),
         web_search_tool=StockNewsWebSearchTool(provider=_FakeSearchProvider(url=url)),
         market_provider=market_provider,  # type: ignore[arg-type]
         ai_paused=False,
@@ -218,9 +249,13 @@ async def test_evaluate_symbol_with_live_1wk_and_7d_is_stateless(db_session: Asy
     assert res.news_count == 1
     assert res.validation_status == ValidationStatus.VALID.value
     assert res.decision["action"] == "BUY"
+    assert res.decision_scores is not None
+    assert res.decision_scores["setup_quality"] == 3.5
+    assert res.decision_probabilities is not None
+    assert res.decision_probabilities["verdict_choice"] == "buy"
     assert len(res.call_logs) == 3
     assert res.llm_calls_count == 3
-    assert fake_provider.calls == 3
+    assert fake_provider.calls == 2
 
     # Confirm zero Stock, MarketCandle, or AgentRun rows were persisted.
     assert (await db_session.execute(select(AgentRun))).scalars().all() == []
@@ -242,6 +277,7 @@ async def test_evaluate_symbol_without_candles_warns_and_still_runs(db_session: 
         fetch_news=True,
         use_cache=False,
         llm_router=LLMRouter(providers=[fake_provider]),
+        decision_service=GeminiDecisionService(api_key="test-key", transport=_FakeDecisionsTransport()),
         web_search_tool=StockNewsWebSearchTool(provider=_FakeSearchProvider(url=url)),
         market_provider=empty_market,  # type: ignore[arg-type]
         ai_paused=False,
@@ -252,6 +288,7 @@ async def test_evaluate_symbol_without_candles_warns_and_still_runs(db_session: 
     assert res.close_price is None
     assert res.period_returns == {}
     assert any("no live price candles" in w for w in res.warnings)
+    assert res.decision["action"] == "NO_TRADE"
     assert res.llm_calls_count == 3
 
 

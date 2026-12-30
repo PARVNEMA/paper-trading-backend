@@ -5,7 +5,15 @@ from __future__ import annotations
 from datetime import date, timedelta
 from decimal import Decimal
 
-from app.domains.market_data.indicators import calculate_indicators, compute_ema, compute_rsi
+from app.domains.market_data.indicators import (
+    calculate_indicators,
+    compute_daily_window,
+    compute_ema,
+    compute_period_returns,
+    compute_rsi,
+    format_daily_window,
+    format_period_returns,
+)
 from app.domains.market_data.providers.base import CandleData
 
 
@@ -70,3 +78,22 @@ def test_ema_and_rsi_edge_cases() -> None:
     assert compute_ema([Decimal("10")], 20) is None
     assert compute_rsi([Decimal("10")] * 5, 14) is None
     assert compute_rsi([Decimal("10")] * 20, 14) == Decimal("50.00")
+
+
+def test_period_returns_include_8m_and_daily_window() -> None:
+    candles = _build_uptrend_candles(380)
+    as_of, close_price, returns = compute_period_returns(daily_candles=candles)
+    assert as_of is not None
+    assert close_price is not None
+    for key in ("1d", "1w", "1m", "3m", "6m", "8m", "12m"):
+        assert key in returns
+        assert returns[key] is not None
+    summary = format_period_returns(returns)
+    assert "8M=" in summary
+
+    window = compute_daily_window(candles, days=7)
+    assert len(window) == 7
+    assert window[-1]["change"] is not None
+    assert window[-1]["change_pct"] is not None
+    formatted = format_daily_window(window)
+    assert len(formatted.split(" | ")) == 7

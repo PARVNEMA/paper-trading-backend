@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 from app.domains.agents.crud import agent_run_crud
@@ -9,6 +10,7 @@ from app.domains.agents.exceptions import AgentRunNotFoundException
 from app.domains.agents.service import agent_orchestrator
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
     from datetime import date
     from uuid import UUID
 
@@ -131,6 +133,34 @@ class AgentController:
             company_name=company_name,
             max_results=max_results,
         )
+
+    async def stream_nifty50_scan(
+        self,
+        db: AsyncSession,
+        *,
+        symbols: list[str] | None = None,
+        limit: int | None = None,
+        fetch_news: bool = True,
+        news_limit: int = 3,
+        persist_buys: bool = True,
+        competition_id: UUID | None = None,
+        auto_execute: bool = True,
+        trade_date: date | None = None,
+    ) -> AsyncIterator[str]:
+        """Yield SSE-formatted frames for the live NIFTY 50 Decisions API scan."""
+        async for event_name, payload in agent_orchestrator.scan_nifty50_stream(
+            db,
+            symbols=symbols,
+            limit=limit,
+            fetch_news=fetch_news,
+            news_limit=news_limit,
+            persist_buys=persist_buys,
+            competition_id=competition_id,
+            auto_execute=auto_execute,
+            trade_date=trade_date,
+        ):
+            encoded = json.dumps(payload, default=str)
+            yield f"event: {event_name}\ndata: {encoded}\n\n"
 
 
 agent_controller = AgentController()

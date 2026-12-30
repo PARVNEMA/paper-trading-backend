@@ -427,6 +427,189 @@ async def _get_session_candle(
     return candles[0] if candles else None
 
 
+async def execute_immediate_paper_order(
+    db: AsyncSession,
+    *,
+    competition: Competition,
+    portfolio_id: uuid.UUID,
+    symbol: str,
+    side: OrderSide,
+    fill_price_ref: Decimal,
+    stop_loss: Decimal | None = None,
+    target_price: Decimal | None = None,
+    trade_date: date,
+    fill_reason: str = "AI_SCAN_IMMEDIATE",
+    apply_slippage: bool = True,
+) -> dict[str, object]:
+    """Validate and immediately fill a paper BUY or SELL order against the live ledger.
+
+    Uses ``SELECT ... FOR UPDATE`` + ``RiskValidator`` + immutable append-only ledger.
+    Flushes only; caller owns ``db.commit()``.
+    """
+    normalized_symbol = symbol.strip().upper()
+    portfolio = await portfolio_crud.get_for_update(db, portfolio_id)
+    if portfolio is None:
+        raise PortfolioNotFoundException(str(portfolio_id))
+
+    risk_cfg = build_risk_config(competition)
+    charges = build_charge_calculator(competition)
+    validator = RiskValidator(config=risk_cfg, charge_calculator=charges)
+    state = await build_risk_state(
+        db,
+        portfolio=portfolio,
+        symbol=normalized_symbol,
+        decision_date=trade_date,
+    )
+
+    if side == OrderSide.SELL and state.open_symbol_quantity <= 0:
+        return {
+            "symbol": normalized_symbol,
+            "side": side.value,
+            "status": "SKIPPED",
+            "order_id": None,
+            "approved_qty": 0,
+            "fill_price": None,
+            "gross_value": None,
+            "fee_amount": None,
+            "net_cash_impact": None,
+            "cash_after": str(portfolio.current_cash),
+            "realized_pnl": None,
+            "rejection_reason": "No open position held to sell",
+        }
+
+    result = validator.validate_order(
+        state=state,
+        side=side,
+        entry_price=fill_price_ref,
+        stop_loss=stop_loss,
+        requested_qty=None,
+        apply_slippage=apply_slippage,
+    )
+
+    order = Order(
+        competition_id=competition.id,
+        portfolio_id=portfolio.id,
+        symbol=normalized_symbol,
+        side=side.value,
+        order_type=OrderType.MARKET_NEXT_OPEN.value,
+        quantity=result.approved_qty,
+        stop_loss=stop_loss,
+        target_price=target_price,
+        decision_date=trade_date,
+        execution_date=trade_date,
+        status=OrderStatus.FILLED.value if result.passed and result.approved_qty > 0 else OrderStatus.REJECTED.value,
+        status_reason=None if result.passed and result.approved_qty > 0 else result.rejection_reason,
+    )
+    await trading_crud.create_order(db, order)
+
+    risk_check = RiskCheck(
+        portfolio_id=portfolio.id,
+        order_id=order.id,
+        symbol=normalized_symbol,
+        side=side.value,
+        passed=result.passed and result.approved_qty > 0,
+        approved_qty=result.approved_qty,
+        rejection_reason=result.rejection_reason,
+        checks_json=result.checks,
+    )
+    await trading_crud.create_risk_check(db, risk_check)
+
+    if not result.passed or result.approved_qty <= 0:
+        return {
+            "symbol": normalized_symbol,
+            "side": side.value,
+            "status": OrderStatus.REJECTED.value,
+            "order_id": str(order.id),
+            "approved_qty": 0,
+            "fill_price": None,
+            "gross_value": None,
+            "fee_amount": None,
+            "net_cash_impact": None,
+            "cash_after": str(portfolio.current_cash),
+            "realized_pnl": None,
+            "rejection_reason": result.rejection_reason or "Risk validation rejected order",
+        }
+
+    cost = charges.estimate_trade_costs(
+        side,
+        result.approved_qty,
+        fill_price_ref,
+        apply_slippage=apply_slippage,
+    )
+    realized_pnl: str | None = None
+
+    if side == OrderSide.BUY:
+        await _settle_buy_fill(
+            db,
+            portfolio=portfolio,
+            order=order,
+            quantity=result.approved_qty,
+            raw_price=cost.raw_price,
+            fill_price=cost.fill_price,
+            slippage_amount=cost.slippage_amount,
+            fee_amount=cost.fee_amount,
+            gross_value=cost.gross_value,
+            net_cash_impact=cost.net_cash_impact,
+            fill_date=trade_date,
+            fill_reason=fill_reason,
+        )
+    else:
+        open_pos = await trading_crud.get_open_position(db, portfolio_id=portfolio.id, symbol=normalized_symbol)
+        if open_pos is None or open_pos.quantity < 1:
+            order.status = OrderStatus.CANCELLED.value
+            order.status_reason = "No open position available at fill"
+            db.add(order)
+            await db.flush()
+            return {
+                "symbol": normalized_symbol,
+                "side": side.value,
+                "status": "SKIPPED",
+                "order_id": str(order.id),
+                "approved_qty": 0,
+                "fill_price": None,
+                "gross_value": None,
+                "fee_amount": None,
+                "net_cash_impact": None,
+                "cash_after": str(portfolio.current_cash),
+                "realized_pnl": None,
+                "rejection_reason": "No open position held to sell",
+            }
+        sell_qty = min(result.approved_qty, open_pos.quantity)
+        trade = await _settle_sell_fill(
+            db,
+            portfolio=portfolio,
+            position=open_pos,
+            order_id=order.id,
+            quantity=sell_qty,
+            raw_price=cost.raw_price,
+            fill_price=cost.fill_price,
+            slippage_amount=cost.slippage_amount,
+            fee_amount=cost.fee_amount,
+            gross_value=cost.gross_value,
+            net_cash_impact=cost.net_cash_impact,
+            fill_date=trade_date,
+            fill_reason=fill_reason,
+            exit_reason=ExitReason.MANUAL_SELL.value,
+        )
+        realized_pnl = str(trade.net_pnl)
+
+    await db.flush()
+    return {
+        "symbol": normalized_symbol,
+        "side": side.value,
+        "status": OrderStatus.FILLED.value,
+        "order_id": str(order.id),
+        "approved_qty": result.approved_qty,
+        "fill_price": str(cost.fill_price),
+        "gross_value": str(cost.gross_value),
+        "fee_amount": str(cost.fee_amount),
+        "net_cash_impact": str(cost.net_cash_impact),
+        "cash_after": str(portfolio.current_cash),
+        "realized_pnl": realized_pnl,
+        "rejection_reason": None,
+    }
+
+
 async def _settle_buy_fill(
     db: AsyncSession,
     *,

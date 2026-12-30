@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time as monotonic_time
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -22,6 +23,7 @@ from sqlalchemy import select
 
 from app.core.config import get_settings
 from app.domains.agents.crud import agent_run_crud
+from app.domains.agents.gemini_decision_service import GeminiDecisionService
 from app.domains.agents.graph import DebateState, build_debate_graph
 from app.domains.agents.llm_router import LLMRouter, RunBudget
 from app.domains.agents.models import (
@@ -49,21 +51,31 @@ from app.domains.analysis.crud import snapshot_crud
 from app.domains.analysis.exceptions import SnapshotNotFoundException
 from app.domains.competitions.crud import competition_crud
 from app.domains.competitions.exceptions import CompetitionNotFoundException
-from app.domains.market_data.indicators import compute_period_returns, format_period_returns
+from app.domains.market_data.indicators import (
+    compute_daily_window,
+    compute_period_returns,
+    format_daily_window,
+    format_period_returns,
+)
 from app.domains.market_data.models import DataStatus
 from app.domains.market_data.service import MarketDataService, build_default_provider
+from app.domains.market_data.universe import NIFTY50_SEED, get_seed_stock
 from app.domains.system_events.crud import system_event_crud
 from app.domains.system_events.models import EventSeverity
+from app.domains.trading.crud import portfolio_crud
 from app.domains.trading.models import (
     DecisionAction,
     DecisionStatus,
+    OrderSide,
     OrderType,
     Portfolio,
     PortfolioOwnerType,
     TradingDecision,
 )
+from app.domains.trading.service import execute_immediate_paper_order
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
     from uuid import UUID
 
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -539,11 +551,12 @@ class AgentOrchestrator:
         fetch_news: bool = True,
         use_cache: bool = False,
         llm_router: LLMRouter | None = None,
+        decision_service: GeminiDecisionService | None = None,
         web_search_tool: StockNewsWebSearchTool | None = None,
         market_provider: YFinanceProvider | None = None,
         ai_paused: bool | None = None,
     ) -> AgentEvaluateResponse:
-        """Run Bull/Bear debate using live 1wk (1y) + last 7d daily returns with zero DB candle storage."""
+        """Run Bull/Bear debate + Gemini Decisions API judge with zero DB candle storage."""
         del candle_limit  # Kept for backward compatibility; live mode uses 1wk + 7d.
         normalized_symbol = symbol.strip().upper()
         now_utc = datetime.now(UTC)
@@ -552,6 +565,7 @@ class AgentOrchestrator:
         settings = get_settings()
         paused = settings.AI_PAUSED if ai_paused is None else ai_paused
         router = llm_router or LLMRouter(settings=settings)
+        judge_service = decision_service or GeminiDecisionService(settings=settings)
         provider = market_provider or build_default_provider()
         budget = RunBudget(
             max_calls=settings.MAX_LLM_CALLS_PER_RUN,
@@ -573,8 +587,7 @@ class AgentOrchestrator:
             weekly_candles=weekly_candles,
         )
         period_returns_json: dict[str, dict[str, Any] | None] = {
-            key: (val.model_dump(mode="json") if val is not None else None)
-            for key, val in computed_returns.items()
+            key: (val.model_dump(mode="json") if val is not None else None) for key, val in computed_returns.items()
         }
         period_returns_summary = format_period_returns(computed_returns) if computed_returns else ""
         context_meta: dict[str, Any] = {
@@ -636,12 +649,15 @@ class AgentOrchestrator:
             db=db if use_cache else None,
             use_cache=use_cache,
             ai_paused=paused,
+            decision_service=judge_service,
         )
 
         initial_state: DebateState = {
             "run_id": f"eval:{normalized_symbol}:{eval_date.isoformat()}",
             "snapshot_id": "stateless",
             "symbol": normalized_symbol,
+            "data_status": data_status,
+            "close_price": str(close_price) if close_price is not None else None,
             "market_context": market_ctx,
             "news_block": news_block,
             "valid_news_ids": [item["id"] for item in sym_news],
@@ -684,6 +700,8 @@ class AgentOrchestrator:
             bull_case=dict(result.get("bull_case") or {}),
             bear_case=dict(result.get("bear_case") or {}),
             decision=dict(result.get("decision") or {}),
+            decision_scores=result.get("decision_scores"),
+            decision_probabilities=result.get("decision_probabilities"),
             validation_status=str(result.get("validation_status") or ValidationStatus.NO_TRADE.value),
             errors=list(result.get("errors") or []),
             warnings=warnings,
@@ -692,6 +710,349 @@ class AgentOrchestrator:
             cache_hits_count=budget.cache_hits,
             tokens_in_total=budget.tokens_in,
             tokens_out_total=budget.tokens_out,
+        )
+
+    async def scan_nifty50_stream(
+        self,
+        db: AsyncSession,
+        *,
+        symbols: list[str] | None = None,
+        limit: int | None = None,
+        fetch_news: bool = True,
+        news_limit: int = 3,
+        persist_buys: bool = True,
+        competition_id: UUID | None = None,
+        auto_execute: bool = True,
+        trade_date: date | None = None,
+        decision_service: GeminiDecisionService | None = None,
+        web_search_tool: StockNewsWebSearchTool | None = None,
+        market_provider: YFinanceProvider | None = None,
+        market_service: MarketDataService | None = None,
+        ai_paused: bool | None = None,
+    ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        """Stream one-by-one Decisions-API-only analysis for NIFTY 50 stocks.
+
+        Zero pre-storage of all 50 stocks: candles are fetched live per stock,
+        evaluated with 1d-7d + 1w/1m/3m/6m/8m/12m returns and up to ``news_limit``
+        news items, and only persisted/tracked when the verdict is ``BUY``.
+        When ``competition_id`` is provided and ``auto_execute=True``, BUY/SELL
+        signals are also validated via ``RiskValidator`` and filled immediately
+        against the competition's ``AI`` portfolio ledger.
+        """
+        started_perf = monotonic_time.perf_counter()
+        settings = get_settings()
+        paused = settings.AI_PAUSED if ai_paused is None else ai_paused
+        eval_date = trade_date or datetime.now(UTC).date()
+        effective_news_limit = max(1, min(news_limit, 5))
+
+        comp = None
+        ai_portfolio = None
+        execute_enabled = bool(competition_id is not None and auto_execute)
+        if execute_enabled and competition_id is not None:
+            comp = await competition_crud.get(db, competition_id)
+            if comp is None:
+                raise CompetitionNotFoundException(str(competition_id))
+            ai_portfolio = await portfolio_crud.get_by_competition_and_owner(
+                db,
+                competition_id=comp.id,
+                owner_type=PortfolioOwnerType.AI.value,
+            )
+            if ai_portfolio is None:
+                execute_enabled = False
+
+        if symbols:
+            target_items: list[tuple[str, str]] = []
+            seen: set[str] = set()
+            for raw in symbols:
+                sym = raw.strip().upper()
+                if not sym or sym in seen:
+                    continue
+                seen.add(sym)
+                seed = get_seed_stock(sym)
+                target_items.append((sym, seed.company_name if seed is not None else sym))
+        else:
+            target_items = [(s.symbol.upper(), s.company_name) for s in NIFTY50_SEED]
+
+        if limit is not None and limit > 0:
+            target_items = target_items[:limit]
+
+        total = len(target_items)
+        judge_service = decision_service or GeminiDecisionService(settings=settings)
+        provider = market_provider or build_default_provider()
+        search_tool = web_search_tool or StockNewsWebSearchTool(settings=settings)
+        mkt_service = market_service or MarketDataService(provider=provider)
+
+        yield (
+            "scan_started",
+            {
+                "total": total,
+                "trade_date": eval_date.isoformat(),
+                "model": judge_service.model,
+                "news_limit": effective_news_limit,
+                "fetch_news": fetch_news,
+                "persist_buys": persist_buys,
+                "competition_id": str(competition_id) if competition_id is not None else None,
+                "auto_execute": execute_enabled,
+                "ai_starting_cash": str(ai_portfolio.current_cash) if ai_portfolio is not None else None,
+                "ai_paused": paused,
+            },
+        )
+
+        if paused:
+            yield (
+                "scan_completed",
+                {
+                    "total": total,
+                    "processed": 0,
+                    "buy_count": 0,
+                    "hold_count": 0,
+                    "sell_count": 0,
+                    "no_trade_count": 0,
+                    "error_count": 0,
+                    "orders_filled": 0,
+                    "orders_rejected": 0,
+                    "orders_skipped": 0,
+                    "executed_orders": [],
+                    "ai_cash_remaining": str(ai_portfolio.current_cash) if ai_portfolio is not None else None,
+                    "tracked_symbols": [],
+                    "buys": [],
+                    "elapsed_ms": int((monotonic_time.perf_counter() - started_perf) * 1000),
+                    "message": "AI_PAUSED kill switch is active",
+                },
+            )
+            return
+
+        buy_count = 0
+        hold_count = 0
+        sell_count = 0
+        no_trade_count = 0
+        error_count = 0
+        orders_filled = 0
+        orders_rejected = 0
+        orders_skipped = 0
+        executed_orders: list[dict[str, Any]] = []
+        tracked_symbols: list[str] = []
+        buys: list[dict[str, Any]] = []
+        processed = 0
+
+        weekly_start = eval_date - timedelta(days=400)
+        daily_start = eval_date - timedelta(days=14)
+
+        for index, (symbol, company_name) in enumerate(target_items, start=1):
+            yield (
+                "stock_started",
+                {
+                    "symbol": symbol,
+                    "company_name": company_name,
+                    "index": index,
+                    "total": total,
+                },
+            )
+
+            try:
+                weekly_map, daily_map = await asyncio.gather(
+                    provider.get_history([symbol], weekly_start, eval_date, interval="1wk"),
+                    provider.get_history([symbol], daily_start, eval_date, interval="1d"),
+                )
+                weekly_candles = weekly_map.get(symbol, [])
+                daily_candles = daily_map.get(symbol, [])
+
+                as_of_date, close_price, computed_returns = compute_period_returns(
+                    daily_candles=daily_candles,
+                    weekly_candles=weekly_candles,
+                )
+                daily_7d = compute_daily_window(daily_candles, days=7)
+                period_returns_json: dict[str, dict[str, Any] | None] = {
+                    key: (val.model_dump(mode="json") if val is not None else None)
+                    for key, val in computed_returns.items()
+                }
+                if as_of_date is not None and close_price is not None:
+                    data_status = DataStatus.STALE.value if as_of_date < eval_date else DataStatus.FRESH.value
+                else:
+                    data_status = DataStatus.PENDING_DATA.value
+
+                yield (
+                    "stock_data_ready",
+                    {
+                        "symbol": symbol,
+                        "company_name": company_name,
+                        "index": index,
+                        "total": total,
+                        "as_of_date": as_of_date.isoformat() if as_of_date is not None else None,
+                        "close_price": str(close_price) if close_price is not None else None,
+                        "data_status": data_status,
+                        "period_returns": period_returns_json,
+                        "daily_7d": daily_7d,
+                    },
+                )
+
+                sym_news: list[dict[str, Any]] = []
+                if fetch_news:
+                    search_results = await search_tool.search_for_symbol(
+                        symbol,
+                        company_name=company_name,
+                        max_results=effective_news_limit,
+                    )
+                    sym_news = search_tool.to_news_entries(search_results)[:effective_news_limit]
+
+                news_block = format_news_block(sym_news)
+                valid_news_ids = [str(item["id"]) for item in sym_news if item.get("id")]
+                yield (
+                    "stock_news_ready",
+                    {
+                        "symbol": symbol,
+                        "index": index,
+                        "total": total,
+                        "news_count": len(sym_news),
+                        "news_items": sym_news,
+                    },
+                )
+
+                market_context = (
+                    f"symbol={symbol}, "
+                    f"company={company_name}, "
+                    f"data_status={data_status}, "
+                    f"as_of_date={as_of_date.isoformat() if as_of_date is not None else 'n/a'}, "
+                    f"close={close_price}, "
+                    f"period_returns: {format_period_returns(computed_returns) if computed_returns else 'n/a'}, "
+                    f"last_7d_daily: {format_daily_window(daily_7d)}"
+                )
+
+                judge_result = await judge_service.judge_direct(
+                    symbol=symbol,
+                    market_context=market_context,
+                    news_block=news_block,
+                    valid_news_ids=valid_news_ids,
+                    data_status=data_status,
+                    close_price=close_price,
+                )
+
+                decision = judge_result.decision
+                action = str(decision.get("action") or "NO_TRADE").upper()
+                tracked = False
+
+                if action == "BUY":
+                    buy_count += 1
+                    if persist_buys:
+                        await mkt_service.ensure_tracked_stock(db, symbol, lookback_days=30)
+                        await db.commit()
+                        tracked = True
+                        tracked_symbols.append(symbol)
+                    buys.append(
+                        {
+                            "symbol": symbol,
+                            "company_name": company_name,
+                            "close_price": str(close_price) if close_price is not None else None,
+                            "confidence": float(decision.get("confidence") or 0.0),
+                            "stop_loss": decision.get("stop_loss"),
+                            "target_price": decision.get("target_price"),
+                            "thesis": decision.get("thesis"),
+                            "tracked": tracked,
+                        }
+                    )
+                elif action == "HOLD":
+                    hold_count += 1
+                elif action == "SELL":
+                    sell_count += 1
+                else:
+                    no_trade_count += 1
+
+                processed += 1
+                yield (
+                    "stock_decision",
+                    {
+                        "symbol": symbol,
+                        "company_name": company_name,
+                        "index": index,
+                        "total": total,
+                        "action": action,
+                        "confidence": float(decision.get("confidence") or 0.0),
+                        "thesis": decision.get("thesis"),
+                        "close_price": str(close_price) if close_price is not None else None,
+                        "stop_loss": decision.get("stop_loss"),
+                        "target_price": decision.get("target_price"),
+                        "decision_scores": judge_result.decision_scores,
+                        "decision_probabilities": judge_result.decision_probabilities,
+                        "status": judge_result.status,
+                        "error_message": judge_result.error_message,
+                        "tracked": tracked,
+                        "tokens_in": judge_result.tokens_in,
+                        "tokens_out": judge_result.tokens_out,
+                        "latency_ms": judge_result.latency_ms,
+                    },
+                )
+
+                if (
+                    execute_enabled
+                    and comp is not None
+                    and ai_portfolio is not None
+                    and action in ("BUY", "SELL")
+                    and close_price is not None
+                    and close_price > Decimal("0")
+                ):
+                    order_side = OrderSide.BUY if action == "BUY" else OrderSide.SELL
+                    order_summary = await execute_immediate_paper_order(
+                        db,
+                        competition=comp,
+                        portfolio_id=ai_portfolio.id,
+                        symbol=symbol,
+                        side=order_side,
+                        fill_price_ref=close_price,
+                        stop_loss=_to_decimal_or_none(decision.get("stop_loss")),
+                        target_price=_to_decimal_or_none(decision.get("target_price")),
+                        trade_date=eval_date,
+                    )
+                    await db.commit()
+                    order_status = str(order_summary.get("status") or "")
+                    if order_status == "FILLED":
+                        orders_filled += 1
+                    elif order_status == "REJECTED":
+                        orders_rejected += 1
+                    else:
+                        orders_skipped += 1
+                    executed_orders.append(dict(order_summary))
+                    yield ("stock_order", dict(order_summary))
+            except Exception as exc:
+                await db.rollback()
+                error_count += 1
+                processed += 1
+                logger.warning("NIFTY 50 SSE scan failed for %s: %s", symbol, exc)
+                yield (
+                    "stock_error",
+                    {
+                        "symbol": symbol,
+                        "company_name": company_name,
+                        "index": index,
+                        "total": total,
+                        "error": str(exc),
+                    },
+                )
+
+        ai_cash_remaining: str | None = None
+        if ai_portfolio is not None:
+            refreshed_portfolio = await portfolio_crud.get(db, ai_portfolio.id)
+            if refreshed_portfolio is not None:
+                ai_cash_remaining = str(refreshed_portfolio.current_cash)
+
+        yield (
+            "scan_completed",
+            {
+                "total": total,
+                "processed": processed,
+                "buy_count": buy_count,
+                "hold_count": hold_count,
+                "sell_count": sell_count,
+                "no_trade_count": no_trade_count,
+                "error_count": error_count,
+                "orders_filled": orders_filled,
+                "orders_rejected": orders_rejected,
+                "orders_skipped": orders_skipped,
+                "executed_orders": executed_orders,
+                "ai_cash_remaining": ai_cash_remaining,
+                "tracked_symbols": tracked_symbols,
+                "buys": buys,
+                "elapsed_ms": int((monotonic_time.perf_counter() - started_perf) * 1000),
+            },
         )
 
     async def test_news_search(

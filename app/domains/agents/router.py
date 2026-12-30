@@ -7,6 +7,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
@@ -29,6 +30,50 @@ router = APIRouter()
 
 DbSessionDep = Annotated[AsyncSession, Depends(get_db)]
 CurrentUserDep = Annotated[User, Depends(get_current_active_user)]
+
+
+@router.get(
+    "/scan-nifty50/stream",
+    status_code=status.HTTP_200_OK,
+    summary="Stream daily one-by-one NIFTY 50 Gemini Decisions API analysis via SSE",
+    tags=["agents"],
+)
+async def stream_nifty50_scan(
+    db: DbSessionDep,
+    _user: CurrentUserDep,
+    symbols: Annotated[str | None, Query(description="Optional comma-separated subset of tickers")] = None,
+    limit: Annotated[int | None, Query(ge=1, le=50)] = None,
+    fetch_news: Annotated[bool, Query()] = True,
+    news_limit: Annotated[int, Query(ge=1, le=5)] = 3,
+    persist_buys: Annotated[bool, Query(description="Start storing daily candles for BUY picks")] = True,
+    competition_id: Annotated[
+        UUID | None,
+        Query(description="When provided, BUY/SELL verdicts execute immediately on the AI portfolio"),
+    ] = None,
+    auto_execute: Annotated[bool, Query(description="Auto-fill BUY/SELL orders when competition_id is set")] = True,
+    trade_date: Annotated[date | None, Query()] = None,
+) -> StreamingResponse:
+    symbol_list = [s.strip() for s in symbols.split(",") if s.strip()] if symbols else None
+    event_stream = agent_controller.stream_nifty50_scan(
+        db,
+        symbols=symbol_list,
+        limit=limit,
+        fetch_news=fetch_news,
+        news_limit=news_limit,
+        persist_buys=persist_buys,
+        competition_id=competition_id,
+        auto_execute=auto_execute,
+        trade_date=trade_date,
+    )
+    return StreamingResponse(
+        event_stream,
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.get(

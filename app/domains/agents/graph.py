@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import operator
+from decimal import Decimal
 from typing import TYPE_CHECKING, Annotated, Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
     from langgraph.graph.state import CompiledStateGraph
     from sqlalchemy.ext.asyncio import AsyncSession
 
+    from app.domains.agents.gemini_decision_service import GeminiDecisionService
     from app.domains.agents.llm_router import LLMCallResult, LLMRouter, RunBudget
 
 
@@ -41,12 +43,16 @@ class DebateState(TypedDict, total=False):
     run_id: str
     snapshot_id: str
     symbol: str
+    data_status: str
+    close_price: str | None
     market_context: str
     news_block: str
     valid_news_ids: list[str]
     bull_case: dict[str, Any]
     bear_case: dict[str, Any]
     decision: dict[str, Any]
+    decision_scores: dict[str, float] | None
+    decision_probabilities: dict[str, Any] | None
     validation_status: str
     errors: Annotated[list[str], operator.add]
     call_logs: Annotated[list[dict[str, Any]], operator.add]
@@ -93,6 +99,7 @@ def build_debate_graph(
     db: AsyncSession | None = None,
     use_cache: bool = True,
     ai_paused: bool | None = None,
+    decision_service: GeminiDecisionService | None = None,
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
     """Compile the Bull-vs-Bear -> Judge -> Citation Validator LangGraph workflow."""
 
@@ -150,6 +157,46 @@ def build_debate_graph(
 
     async def judge_node(state: DebateState) -> dict[str, Any]:
         symbol = state["symbol"]
+        if decision_service is not None:
+            raw_close = state.get("close_price")
+            close_dec = Decimal(raw_close) if raw_close is not None else None
+            judge_res = await decision_service.judge(
+                symbol=symbol,
+                market_context=state.get("market_context", ""),
+                news_block=state.get("news_block", ""),
+                bull_case=state.get("bull_case", {}),
+                bear_case=state.get("bear_case", {}),
+                valid_news_ids=state.get("valid_news_ids", []),
+                data_status=state.get("data_status", "UNKNOWN"),
+                close_price=close_dec,
+            )
+            budget.calls_used += 1
+            budget.tokens_in += judge_res.tokens_in
+            budget.tokens_out += judge_res.tokens_out
+            log = {
+                "symbol": symbol,
+                "node_name": "judge",
+                "provider": judge_res.provider,
+                "model": judge_res.model,
+                "prompt_version": judge_res.prompt_version,
+                "prompt_hash": f"{judge_res.prompt_version}:{symbol}",
+                "cache_hit": False,
+                "tokens_in": judge_res.tokens_in,
+                "tokens_out": judge_res.tokens_out,
+                "latency_ms": judge_res.latency_ms,
+                "status": judge_res.status,
+                "error_message": judge_res.error_message,
+            }
+            update: dict[str, Any] = {
+                "decision": judge_res.decision,
+                "decision_scores": judge_res.decision_scores,
+                "decision_probabilities": judge_res.decision_probabilities,
+                "call_logs": [log],
+            }
+            if judge_res.error_message:
+                update["errors"] = [judge_res.error_message]
+            return update
+
         user_prompt = (
             f"Symbol: {symbol}\n"
             f"Market context: {state.get('market_context', '')}\n"

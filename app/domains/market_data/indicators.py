@@ -24,6 +24,7 @@ _PERIOD_HORIZONS: tuple[tuple[str, int], ...] = (
     ("1m", 30),
     ("3m", 90),
     ("6m", 180),
+    ("8m", 240),
     ("12m", 365),
 )
 
@@ -195,9 +196,56 @@ def compute_period_returns(
     return latest_date, latest_close.quantize(_FOUR_DP), results
 
 
+def compute_daily_window(
+    daily_candles: Sequence[CandleLike],
+    *,
+    days: int = 7,
+) -> list[dict[str, str | None]]:
+    """Return the last ``days`` trading sessions with close, change, and change_pct."""
+    ordered = sorted(daily_candles, key=lambda c: c.candle_date)
+    if not ordered:
+        return []
+    start_idx = max(0, len(ordered) - days)
+    window: list[dict[str, str | None]] = []
+    for idx in range(start_idx, len(ordered)):
+        curr = ordered[idx]
+        close = curr.close_price.quantize(_TWO_DP)
+        change_str: str | None = None
+        change_pct_str: str | None = None
+        if idx > 0 and ordered[idx - 1].close_price > 0:
+            prev_close = ordered[idx - 1].close_price
+            diff = (curr.close_price - prev_close).quantize(_TWO_DP)
+            pct = (((curr.close_price - prev_close) / prev_close) * _HUNDRED).quantize(_TWO_DP)
+            change_str = f"{diff:+.2f}"
+            change_pct_str = f"{pct:+.2f}"
+        window.append(
+            {
+                "date": curr.candle_date.isoformat(),
+                "close": f"{close:.2f}",
+                "change": change_str,
+                "change_pct": change_pct_str,
+            }
+        )
+    return window
+
+
+def format_daily_window(daily_window: Sequence[dict[str, str | None]]) -> str:
+    """Format the 1d-7d daily session list into a single compact line for LLM input."""
+    if not daily_window:
+        return "n/a"
+    parts: list[str] = []
+    for item in daily_window:
+        pct = item.get("change_pct")
+        if pct is not None:
+            parts.append(f"{item['date']}:{item['close']} ({pct}%)")
+        else:
+            parts.append(f"{item['date']}:{item['close']}")
+    return " | ".join(parts)
+
+
 def format_period_returns(period_returns: dict[str, Any]) -> str:
     """Render Groww-style period returns as a compact token-efficient line."""
-    labels = ("1d", "1w", "1m", "3m", "6m", "12m")
+    labels = ("1d", "1w", "1m", "3m", "6m", "8m", "12m")
     parts: list[str] = []
     for label in labels:
         item = period_returns.get(label)

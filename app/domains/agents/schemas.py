@@ -271,6 +271,14 @@ class AgentEvaluateResponse(BaseModel):
     bull_case: dict[str, Any] = Field(default_factory=dict)
     bear_case: dict[str, Any] = Field(default_factory=dict)
     decision: dict[str, Any] = Field(default_factory=dict)
+    decision_scores: dict[str, float] | None = Field(
+        default=None,
+        description="Expected ordinal rubric scores returned by the Gemini Decisions API judge.",
+    )
+    decision_probabilities: dict[str, Any] | None = Field(
+        default=None,
+        description="Calibrated noul/choice probabilities and gate diagnostics from the Gemini Decisions API judge.",
+    )
     validation_status: str
     errors: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
