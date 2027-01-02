@@ -222,6 +222,16 @@ class MarketSyncResponse(BaseModel):
     completed_at: datetime
 
 
+class MarketCronSyncResponse(BaseModel):
+    """Summary returned after a scheduled morning/evening market data cron sync."""
+
+    slot: str
+    nifty50_total: int
+    nifty50_refreshed: int
+    nifty50_warnings: list[str] = Field(default_factory=list)
+    candles_sync: MarketSyncResponse
+
+
 class SeedUniverseResponse(BaseModel):
     """Summary returned after seeding the NIFTY 50 universe and calendar."""
 

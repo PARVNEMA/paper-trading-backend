@@ -1,0 +1,12 @@
+{
+  "crons": [
+    {
+      "path": "/api/v1/market/cron/sync?slot=morning",
+      "schedule": "0 4 * * *"
+    },
+    {
+      "path": "/api/v1/market/cron/sync?slot=evening",
+      "schedule": "30 10 * * *"
+    }
+  ]
+}

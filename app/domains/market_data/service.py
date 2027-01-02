@@ -51,8 +51,6 @@ from app.domains.market_data.universe import (
     get_seed_stock,
 )
 from app.domains.market_data.validation import validate_candle_series
-from app.domains.system_events.crud import system_event_crud
-from app.domains.system_events.models import EventSeverity
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -267,18 +265,10 @@ class MarketDataService:
                     )
                     if tripped:
                         stale_symbols.append(symbol)
-                        await system_event_crud.record(
-                            db,
-                            event_type="MARKET_DATA_CIRCUIT_OPEN",
-                            severity=EventSeverity.WARNING,
-                            source="market_data",
-                            symbol=symbol,
-                            message=(
-                                f"Circuit breaker tripped for {symbol} after "
-                                f"{stock.consecutive_failures} consecutive failures; marked STALE."
-                            ),
-                            details_json={"provider": self.provider.provider_name},
-                            occurred_at=now_utc,
+                        logger.warning(
+                            "Circuit breaker tripped for %s after %d consecutive failures; marked STALE.",
+                            symbol,
+                            stock.consecutive_failures,
                         )
                         warnings.append(f"{symbol}: marked STALE after {stock.consecutive_failures} failures")
                     else:
@@ -292,17 +282,11 @@ class MarketDataService:
             anomalies_flagged += validation.anomaly_count
 
             for rejected in validation.rejected_candles:
-                await system_event_crud.record(
-                    db,
-                    event_type="INVALID_CANDLE_REJECTED",
-                    severity=EventSeverity.WARNING,
-                    source="market_data",
-                    symbol=symbol,
-                    message=(
-                        f"Rejected invalid candle for {symbol} on {rejected.candle.candle_date}: "
-                        f"{rejected.rejection_reason}"
-                    ),
-                    occurred_at=now_utc,
+                logger.warning(
+                    "Rejected invalid candle for %s on %s: %s",
+                    symbol,
+                    rejected.candle.candle_date,
+                    rejected.rejection_reason,
                 )
 
             if validation.anomaly_count > 0:
@@ -337,14 +321,11 @@ class MarketDataService:
         await db.flush()
 
         if failed_symbols:
-            await system_event_crud.record(
-                db,
-                event_type="MARKET_SYNC_PARTIAL_FAILURE",
-                severity=EventSeverity.WARNING,
-                source="market_data",
-                message=f"Sync completed with {len(failed_symbols)} failed symbol(s).",
-                details_json={"failed_symbols": failed_symbols, "stale_symbols": stale_symbols},
-                occurred_at=now_utc,
+            logger.warning(
+                "Market sync completed with %d failed symbol(s): %s (stale=%s)",
+                len(failed_symbols),
+                failed_symbols,
+                stale_symbols,
             )
 
         return MarketSyncResponse(
@@ -532,7 +513,7 @@ class MarketDataService:
         weekly_candles = []
         if hasattr(self.provider, "get_history"):
             weekly_start = effective_end - timedelta(days=400)
-            daily_start = effective_end - timedelta(days=10)
+            daily_start = effective_end - timedelta(days=max(10, days)) if days <= 14 else effective_end - timedelta(days=10)
             weekly_map, daily_map = await asyncio.gather(
                 self.provider.get_history([normalized], weekly_start, effective_end, interval="1wk"),
                 self.provider.get_history([normalized], daily_start, effective_end, interval="1d"),
@@ -569,6 +550,13 @@ class MarketDataService:
             )
 
         if hasattr(self.provider, "get_history"):
+            # Return week-wise candles filtered to `days` for charting; use daily candles for short windows.
+            if days <= 14:
+                chart_candles = [c for c in candles if c.candle_date >= effective_start]
+            else:
+                chart_candles = [c for c in weekly_candles if c.candle_date >= effective_start]
+            if not chart_candles:
+                chart_candles = weekly_candles or candles
             return LiveStockPreviewResponse(
                 symbol=normalized,
                 company_name=seed.company_name if seed is not None else None,
@@ -590,7 +578,7 @@ class MarketDataService:
                         adj_close=c.adj_close,
                         volume=c.volume,
                     )
-                    for c in candles
+                    for c in chart_candles
                 ],
                 indicators=None,
                 warnings=[],

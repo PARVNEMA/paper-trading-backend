@@ -20,8 +20,6 @@ from app.domains.agents.schemas import (
     AgentRunDetailResponse,
     AgentRunRequest,
     AgentRunResponse,
-    BlindDecisionRevealResponse,
-    SealedDecisionStatusResponse,
 )
 from app.models.user import User
 from app.schemas.common import ApiResponse, PaginatedApiResponse
@@ -101,7 +99,7 @@ async def test_news_search(
     "/evaluate",
     response_model=ApiResponse[AgentEvaluateResponse],
     status_code=status.HTTP_200_OK,
-    summary="Statelessly evaluate a single symbol with Bull/Bear debate (for direct AI testing)",
+    summary="Statelessly evaluate a single symbol with the Gemini Decisions API LangGraph flow",
     tags=["agents"],
 )
 async def evaluate_symbol(
@@ -117,7 +115,7 @@ async def evaluate_symbol(
     "/runs",
     response_model=ApiResponse[AgentRunDetailResponse],
     status_code=status.HTTP_201_CREATED,
-    summary="Trigger an AI scanner + LangGraph Bull/Bear debate run on a frozen snapshot",
+    summary="Trigger an AI scanner + LangGraph Gemini Decisions API run on a frozen snapshot",
     tags=["agents"],
 )
 async def trigger_agent_run(
@@ -157,7 +155,7 @@ async def list_agent_runs(
     "/runs/{run_id}",
     response_model=ApiResponse[AgentRunDetailResponse],
     status_code=status.HTTP_200_OK,
-    summary="Get agent run detail including Bull/Bear debates and LLM call logs",
+    summary="Get agent run detail including candidate decisions and API call logs",
     tags=["agents"],
 )
 async def get_agent_run(
@@ -165,44 +163,4 @@ async def get_agent_run(
     db: DbSessionDep,
 ) -> ApiResponse[AgentRunDetailResponse]:
     result = await agent_controller.get_run(db, run_id=run_id)
-    return ApiResponse.ok(result)
-
-
-@router.get(
-    "/competitions/{competition_id}/sealed-status",
-    response_model=ApiResponse[SealedDecisionStatusResponse],
-    status_code=status.HTTP_200_OK,
-    summary="Check whether the AI decision is sealed pending human submission",
-    tags=["agents"],
-)
-async def get_sealed_status(
-    competition_id: UUID,
-    db: DbSessionDep,
-    execution_date: Annotated[date, Query()],
-) -> ApiResponse[SealedDecisionStatusResponse]:
-    result = await agent_controller.get_sealed_status(
-        db,
-        competition_id=competition_id,
-        execution_date=execution_date,
-    )
-    return ApiResponse.ok(result)
-
-
-@router.get(
-    "/competitions/{competition_id}/decisions",
-    response_model=ApiResponse[BlindDecisionRevealResponse],
-    status_code=status.HTTP_200_OK,
-    summary="Fetch AI decision for a session respecting blind-mode sealing",
-    tags=["agents"],
-)
-async def get_blind_decision(
-    competition_id: UUID,
-    db: DbSessionDep,
-    execution_date: Annotated[date, Query()],
-) -> ApiResponse[BlindDecisionRevealResponse]:
-    result = await agent_controller.get_blind_decision(
-        db,
-        competition_id=competition_id,
-        execution_date=execution_date,
-    )
     return ApiResponse.ok(result)

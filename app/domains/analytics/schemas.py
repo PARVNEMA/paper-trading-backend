@@ -102,13 +102,3 @@ class CalibrationResponse(BaseModel):
     brier_score: float | None = None
     low_sample_warning: bool
     buckets: list[CalibrationBucketResponse] = Field(default_factory=list)
-
-
-class SchedulerStatusResponse(BaseModel):
-    """Operational status for the APScheduler IST automation jobs."""
-
-    enabled: bool
-    running: bool
-    timezone: str
-    morning_time_ist: str
-    evening_time_ist: str

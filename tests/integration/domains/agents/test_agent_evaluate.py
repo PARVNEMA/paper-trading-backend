@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING
@@ -12,11 +11,10 @@ import pytest
 from sqlalchemy import select
 
 from app.domains.agents.gemini_decision_service import GeminiDecisionService
-from app.domains.agents.llm_router import LLMRouter, RawLLMResult
 from app.domains.agents.models import AgentRun, ValidationStatus
 from app.domains.agents.schemas import AgentEvaluateResponse, AgentNewsTestResponse
 from app.domains.agents.service import agent_orchestrator
-from app.domains.agents.tools.web_search import StockNewsWebSearchTool, compute_result_id
+from app.domains.agents.tools.web_search import StockNewsWebSearchTool
 from app.domains.market_data.indicators import compute_period_returns, format_period_returns
 from app.domains.market_data.models import DataStatus, MarketCandle, Stock
 from app.domains.market_data.providers.base import CandleData
@@ -46,46 +44,10 @@ class _FakeSearchProvider:
         ]
 
 
-class _FakeDebateProvider:
-    def __init__(self, *, news_id: str) -> None:
-        self.name = "gemini"
-        self.model = "gemini-2.5-flash"
-        self._news_id = news_id
+class _FakeDecisionsTransport:
+    def __init__(self) -> None:
         self.calls = 0
 
-    async def generate_json(
-        self,
-        *,
-        system_prompt: str,
-        user_prompt: str,
-        timeout_seconds: float,
-    ) -> RawLLMResult:
-        self.calls += 1
-        if "AgentDecisionOutput" in system_prompt:
-            payload = {
-                "symbol": "TCS.NS",
-                "action": "BUY",
-                "thesis": "Strong momentum and deal win.",
-                "bull_arguments": ["Positive catalyst"],
-                "bear_arguments": ["Valuation risk"],
-                "invalidating_conditions": ["Close below 3900"],
-                "cited_news_item_ids": [self._news_id],
-                "entry_rule": "NEXT_SESSION_OPEN",
-                "stop_loss": "3900.00",
-                "target_price": "4300.00",
-                "confidence": 0.78,
-                "uncertainties": [],
-            }
-        else:
-            payload = {"points": ["Evidence-backed thesis."], "cited_news_item_ids": [self._news_id]}
-        return RawLLMResult(
-            text=json.dumps(payload),
-            tokens_in=80,
-            tokens_out=40,
-        )
-
-
-class _FakeDecisionsTransport:
     async def post_decision(
         self,
         *,
@@ -95,6 +57,7 @@ class _FakeDecisionsTransport:
         timeout_seconds: float,
     ) -> dict[str, object]:
         del url, headers, payload, timeout_seconds
+        self.calls += 1
         return {
             "answers": {
                 "has_red_flags": {"type": "noul", "noul": 0.05, "confidence": 0.95},
@@ -221,17 +184,13 @@ async def test_evaluate_symbol_with_live_1wk_and_7d_is_stateless(db_session: Asy
     market_provider = _FakeMarketProvider(weekly_candles=weekly, daily_candles=daily)
 
     url = "https://economictimes.indiatimes.com/tcs-deal"
-    news_id = compute_result_id(url)
-    fake_provider = _FakeDebateProvider(news_id=news_id)
+    transport = _FakeDecisionsTransport()
 
     res = await agent_orchestrator.evaluate_symbol(
-        db_session,
         symbol="tcs.ns",
         trade_date=today,
         fetch_news=True,
-        use_cache=False,
-        llm_router=LLMRouter(providers=[fake_provider]),
-        decision_service=GeminiDecisionService(api_key="test-key", transport=_FakeDecisionsTransport()),
+        decision_service=GeminiDecisionService(api_key="test-key", transport=transport),
         web_search_tool=StockNewsWebSearchTool(provider=_FakeSearchProvider(url=url)),
         market_provider=market_provider,  # type: ignore[arg-type]
         ai_paused=False,
@@ -253,9 +212,9 @@ async def test_evaluate_symbol_with_live_1wk_and_7d_is_stateless(db_session: Asy
     assert res.decision_scores["setup_quality"] == 3.5
     assert res.decision_probabilities is not None
     assert res.decision_probabilities["verdict_choice"] == "buy"
-    assert len(res.call_logs) == 3
-    assert res.llm_calls_count == 3
-    assert fake_provider.calls == 2
+    assert len(res.call_logs) == 1
+    assert res.llm_calls_count == 1
+    assert transport.calls == 1
 
     # Confirm zero Stock, MarketCandle, or AgentRun rows were persisted.
     assert (await db_session.execute(select(AgentRun))).scalars().all() == []
@@ -264,19 +223,14 @@ async def test_evaluate_symbol_with_live_1wk_and_7d_is_stateless(db_session: Asy
 
 
 @pytest.mark.asyncio
-async def test_evaluate_symbol_without_candles_warns_and_still_runs(db_session: AsyncSession) -> None:
+async def test_evaluate_symbol_without_candles_warns_and_still_runs() -> None:
     url = "https://economictimes.indiatimes.com/infy-update"
-    news_id = compute_result_id(url)
-    fake_provider = _FakeDebateProvider(news_id=news_id)
     empty_market = _FakeMarketProvider()
 
     res = await agent_orchestrator.evaluate_symbol(
-        db_session,
         symbol="INFY.NS",
         trade_date=date(2026, 12, 29),
         fetch_news=True,
-        use_cache=False,
-        llm_router=LLMRouter(providers=[fake_provider]),
         decision_service=GeminiDecisionService(api_key="test-key", transport=_FakeDecisionsTransport()),
         web_search_tool=StockNewsWebSearchTool(provider=_FakeSearchProvider(url=url)),
         market_provider=empty_market,  # type: ignore[arg-type]
@@ -289,25 +243,24 @@ async def test_evaluate_symbol_without_candles_warns_and_still_runs(db_session: 
     assert res.period_returns == {}
     assert any("no live price candles" in w for w in res.warnings)
     assert res.decision["action"] == "NO_TRADE"
-    assert res.llm_calls_count == 3
+    assert res.llm_calls_count == 1
 
 
 @pytest.mark.asyncio
-async def test_evaluate_symbol_respects_ai_paused(db_session: AsyncSession) -> None:
-    fake_provider = _FakeDebateProvider(news_id="web-1")
+async def test_evaluate_symbol_respects_ai_paused() -> None:
+    transport = _FakeDecisionsTransport()
     empty_market = _FakeMarketProvider()
     res = await agent_orchestrator.evaluate_symbol(
-        db_session,
         symbol="RELIANCE.NS",
         fetch_news=False,
-        llm_router=LLMRouter(providers=[fake_provider]),
+        decision_service=GeminiDecisionService(api_key="test-key", transport=transport),
         market_provider=empty_market,  # type: ignore[arg-type]
         ai_paused=True,
     )
 
     assert res.validation_status == ValidationStatus.NO_TRADE.value
     assert any("AI_PAUSED" in e for e in res.errors)
-    assert fake_provider.calls == 0
+    assert transport.calls == 0
 
 
 @pytest.mark.asyncio

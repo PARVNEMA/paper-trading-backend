@@ -1,24 +1,17 @@
-"""Unit tests for analytics calculators (Sharpe, Sortino, drawdown, calibration) and advisory lock."""
+"""Unit tests for analytics calculators (Sharpe, Sortino, drawdown, calibration)."""
 
 from __future__ import annotations
 
 import uuid
 from datetime import date, timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING
 
-import pytest
-
-from app.core.scheduler import advisory_lock, create_scheduler
 from app.domains.analytics.calculators import (
     compute_calibration_buckets,
     compute_equity_metrics,
     compute_trade_stats,
 )
 from app.domains.trading.models import PortfolioSnapshot, Trade
-
-if TYPE_CHECKING:
-    from sqlalchemy.ext.asyncio import AsyncSession
 
 
 def _make_snap(idx: int, equity: str, daily_ret_pct: str) -> PortfolioSnapshot:
@@ -108,21 +101,3 @@ def test_compute_calibration_buckets_and_brier() -> None:
     high_bucket = next(b for b in buckets if b["bucket"] == "0.8-1.0")
     assert high_bucket["count"] == 2
     assert high_bucket["actual_win_rate"] == 1.0
-
-
-@pytest.mark.asyncio
-async def test_advisory_lock_blocks_concurrent_holder(db_session: AsyncSession) -> None:
-    async with advisory_lock(db_session, 999111) as first:
-        assert first is True
-        async with advisory_lock(db_session, 999111) as second:
-            assert second is False
-    # Released after context exits
-    async with advisory_lock(db_session, 999111) as third:
-        assert third is True
-
-
-def test_create_scheduler_registers_morning_and_evening_jobs() -> None:
-    scheduler = create_scheduler()
-    job_ids = {job.id for job in scheduler.get_jobs()}
-    assert "morning_ist_job" in job_ids
-    assert "evening_ist_job" in job_ids

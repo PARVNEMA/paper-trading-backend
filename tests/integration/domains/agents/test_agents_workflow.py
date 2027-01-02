@@ -1,8 +1,7 @@
-"""Integration tests for Phase 4 end-to-end LangGraph run, caching replay, and blind mode."""
+"""Integration tests for the LangGraph + Gemini Decisions API agent run workflow."""
 
 from __future__ import annotations
 
-import json
 import uuid
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -10,10 +9,10 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from app.domains.agents.llm_router import LLMRouter, RawLLMResult
+from app.domains.agents.gemini_decision_service import GeminiDecisionService
 from app.domains.agents.models import AgentRunStatus, ValidationStatus
 from app.domains.agents.service import agent_orchestrator
-from app.domains.agents.tools.web_search import StockNewsWebSearchTool, compute_result_id
+from app.domains.agents.tools.web_search import StockNewsWebSearchTool
 from app.domains.analysis.service import snapshot_builder
 from app.domains.competitions.models import Competition, CompetitionMode
 from app.domains.market_data.models import MarketCandle, Stock
@@ -53,70 +52,64 @@ class FakeWebSearchProvider:
             {
                 "title": "Unverified blog post should be filtered",
                 "url": "https://untrusted-blog.example.com/tcs-rumor",
-                "snippet": "Should never reach the LLM.",
+                "snippet": "Should never reach the judge.",
             },
         ]
 
 
-class ScriptedDebateProvider:
-    """Fake LLM provider that responds based on prompt schema (CaseArgument vs AgentDecisionOutput)."""
+class FakeDecisionsTransport:
+    """In-memory Gemini Decisions API transport returning deterministic rubric answers."""
 
-    def __init__(self, *, news_id: str, hallucinate: bool = False) -> None:
-        self.name = "gemini"
-        self.model = "gemini-2.5-flash"
-        self._news_id = news_id
-        self._hallucinate = hallucinate
+    def __init__(self, *, verdict: str = "buy") -> None:
+        self.verdict = verdict
         self.calls = 0
 
-    async def generate_json(
+    async def post_decision(
         self,
         *,
-        system_prompt: str,
-        user_prompt: str,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, object],
         timeout_seconds: float,
-    ) -> RawLLMResult:
+    ) -> dict[str, object]:
+        del url, headers, payload, timeout_seconds
         self.calls += 1
-        if "AgentDecisionOutput" in system_prompt:
-            cited = ["web-000000dead"] if self._hallucinate else [self._news_id]
-            payload = {
-                "symbol": "TCS.NS",
-                "action": "BUY",
-                "thesis": "Strong momentum and positive earnings news catalyst.",
-                "bull_arguments": ["EMA20 above EMA50", "Positive order book news"],
-                "bear_arguments": ["Moderate valuation risk"],
-                "invalidating_conditions": ["Close below 3900"],
-                "cited_news_item_ids": cited,
-                "entry_rule": "NEXT_SESSION_OPEN",
-                "stop_loss": "3900.00",
-                "target_price": "4250.00",
-                "confidence": 0.78,
-                "uncertainties": ["Broad market volatility"],
-            }
+        if self.verdict == "buy":
+            probs = {"buy": 0.78, "hold": 0.14, "sell": 0.04, "insufficient_data": 0.04}
+            setup_score = 3.6
+            red_flag = 0.05
         else:
-            payload = {
-                "points": ["Evidence-backed point for TCS.NS"],
-                "cited_news_item_ids": [self._news_id],
-            }
-        return RawLLMResult(text=json.dumps(payload), tokens_in=120, tokens_out=45)
+            probs = {"buy": 0.08, "hold": 0.12, "sell": 0.05, "insufficient_data": 0.75}
+            setup_score = 1.2
+            red_flag = 0.65
+        return {
+            "answers": {
+                "has_red_flags": {"type": "noul", "noul": red_flag, "confidence": 0.9},
+                "violates_strategy_rules": {"type": "noul", "noul": 0.05, "confidence": 0.95},
+                "trend_aligned": {"type": "noul", "noul": 0.85, "confidence": 0.85},
+                "news_sentiment": {"type": "score", "score": 3.3, "confidence": 0.8},
+                "setup_quality": {"type": "score", "score": setup_score, "confidence": 0.85},
+                "risk_reward_clarity": {"type": "score", "score": 2.4, "confidence": 0.8},
+                "verdict": {
+                    "type": "choice",
+                    "choice": self.verdict,
+                    "probabilities": probs,
+                    "confidence": probs[self.verdict],
+                },
+            },
+            "usage": {"total_input_tokens": 300, "total_output_tokens": 0, "total_tokens": 300},
+        }
 
 
-async def _seed_competition_and_snapshot(db: AsyncSession) -> tuple[Competition, Portfolio, Portfolio, str, str]:
+async def _seed_competition_and_snapshot(db: AsyncSession) -> tuple[Competition, Portfolio, str, str]:
     comp = Competition(
-        name="Phase 4 Test Comp",
+        name="Gemini Decisions Test Comp",
         mode=CompetitionMode.LIVE.value,
         starting_capital=Decimal("100000.00"),
-        blind_mode_enabled=True,
     )
     db.add(comp)
     await db.flush()
 
-    human_p = Portfolio(
-        competition_id=comp.id,
-        owner_type=PortfolioOwnerType.HUMAN.value,
-        name="Human",
-        starting_capital=Decimal("100000.00"),
-        current_cash=Decimal("100000.00"),
-    )
     ai_p = Portfolio(
         competition_id=comp.id,
         owner_type=PortfolioOwnerType.AI.value,
@@ -124,7 +117,7 @@ async def _seed_competition_and_snapshot(db: AsyncSession) -> tuple[Competition,
         starting_capital=Decimal("100000.00"),
         current_cash=Decimal("100000.00"),
     )
-    db.add_all([human_p, ai_p])
+    db.add(ai_p)
 
     stock = Stock(symbol="TCS.NS", company_name="Tata Consultancy Services", sector="IT", is_active=True)
     db.add(stock)
@@ -159,110 +152,59 @@ async def _seed_competition_and_snapshot(db: AsyncSession) -> tuple[Competition,
     )
     await db.commit()
     article_url = "https://www.moneycontrol.com/news/business/tcs-wins-major-deal.html"
-    return comp, human_p, ai_p, str(snapshot.id), article_url
+    return comp, ai_p, str(snapshot.id), article_url
 
 
 @pytest.mark.asyncio
-async def test_end_to_end_agent_run_caching_and_blind_mode(db_session: AsyncSession) -> None:
-    comp, human_p, _ai_p, snapshot_id_str, article_url = await _seed_competition_and_snapshot(db_session)
+async def test_end_to_end_gemini_decisions_langgraph_run(db_session: AsyncSession) -> None:
+    comp, _ai_p, snapshot_id_str, article_url = await _seed_competition_and_snapshot(db_session)
     snapshot_id = uuid.UUID(snapshot_id_str)
     exec_date = date(2026, 12, 25)
-    news_id = compute_result_id(article_url)
 
-    fake_provider = ScriptedDebateProvider(news_id=news_id)
-    router = LLMRouter(providers=[fake_provider])
+    transport = FakeDecisionsTransport(verdict="buy")
+    decision_service = GeminiDecisionService(api_key="test-key", transport=transport)
     search_provider = FakeWebSearchProvider(url=article_url)
     search_tool = StockNewsWebSearchTool(provider=search_provider)
 
-    # 1. First run invokes web search + fake LLM for Bull, Bear, and Judge (3 live calls)
-    run1 = await agent_orchestrator.execute_run(
+    run = await agent_orchestrator.execute_run(
         db_session,
         competition_id=comp.id,
         snapshot_id=snapshot_id,
         execution_date=exec_date,
         max_candidates=3,
-        use_cache=True,
-        llm_router=router,
+        decision_service=decision_service,
         web_search_tool=search_tool,
         ai_paused=False,
     )
     await db_session.commit()
 
-    assert run1.status == AgentRunStatus.COMPLETED.value
-    assert run1.selected_symbol == "TCS.NS"
-    assert run1.selected_action == DecisionAction.BUY.value
-    assert run1.llm_calls_count == 3
-    assert run1.cache_hits_count == 0
-    assert run1.decision_id is not None
-    assert fake_provider.calls == 3
+    assert run.status == AgentRunStatus.COMPLETED.value
+    assert run.selected_symbol == "TCS.NS"
+    assert run.selected_action == DecisionAction.BUY.value
+    assert run.llm_calls_count == 1
+    assert run.cache_hits_count == 0
+    assert run.decision_id is not None
+    assert transport.calls == 1
     assert search_provider.calls == 1
-    assert len(run1.call_logs) == 3
+    assert len(run.call_logs) == 1
+    assert run.call_logs[0].node_name == "judge"
 
-    # 2. Blind mode keeps AI decision SEALED before human submits
-    sealed_before = await agent_orchestrator.get_blind_decision(
-        db_session, competition_id=comp.id, execution_date=exec_date
-    )
-    assert sealed_before.ai_decided is True
-    assert sealed_before.human_submitted is False
-    assert sealed_before.sealed is True
-    assert sealed_before.decision is None
-
-    # 3. Once human submits, AI decision reveals cleanly
-    human_dec = TradingDecision(
-        competition_id=comp.id,
-        portfolio_id=human_p.id,
-        owner_type=PortfolioOwnerType.HUMAN.value,
-        symbol="TCS.NS",
-        action=DecisionAction.HOLD.value,
-        decision_date=date(2026, 12, 24),
-        execution_date=exec_date,
-        submitted_at_utc=datetime(2026, 12, 25, 3, 0, tzinfo=UTC),
-        deadline_utc=datetime(2026, 12, 25, 3, 30, tzinfo=UTC),
-        status=DecisionStatus.SUBMITTED.value,
-    )
-    db_session.add(human_dec)
-    await db_session.commit()
-
-    revealed = await agent_orchestrator.get_blind_decision(db_session, competition_id=comp.id, execution_date=exec_date)
-    await db_session.commit()
-    assert revealed.sealed is False
-    assert revealed.decision is not None
-    assert revealed.decision.symbol == "TCS.NS"
-    assert revealed.decision.action == DecisionAction.BUY.value
-    assert revealed.decision.status == DecisionStatus.REVEALED.value
-
-    # 4. Replay run hits cache with 0 live LLM calls
-    run2 = await agent_orchestrator.execute_run(
-        db_session,
-        competition_id=comp.id,
-        snapshot_id=snapshot_id,
-        execution_date=exec_date,
-        max_candidates=3,
-        use_cache=True,
-        dry_run=True,
-        llm_router=router,
-        web_search_tool=search_tool,
-        ai_paused=False,
-    )
-    await db_session.commit()
-
-    assert run2.status == AgentRunStatus.COMPLETED.value
-    assert run2.selected_symbol == "TCS.NS"
-    assert run2.selected_action == DecisionAction.BUY.value
-    assert run2.llm_calls_count == 0
-    assert run2.cache_hits_count == 3
-    assert fake_provider.calls == 3  # Zero new LLM calls!
+    # AI decision is submitted directly (no blind-mode sealing)
+    saved_dec = await db_session.get(TradingDecision, run.decision_id)
+    assert saved_dec is not None
+    assert saved_dec.status == DecisionStatus.SUBMITTED.value
+    assert saved_dec.symbol == "TCS.NS"
+    assert saved_dec.action == DecisionAction.BUY.value
 
 
 @pytest.mark.asyncio
-async def test_hallucinated_citation_degrades_run_to_no_trade(db_session: AsyncSession) -> None:
-    comp, _human_p, _ai_p, snapshot_id_str, article_url = await _seed_competition_and_snapshot(db_session)
+async def test_low_confidence_or_red_flag_degrades_to_no_trade(db_session: AsyncSession) -> None:
+    comp, _ai_p, snapshot_id_str, article_url = await _seed_competition_and_snapshot(db_session)
     snapshot_id = uuid.UUID(snapshot_id_str)
     exec_date = date(2026, 12, 26)
-    news_id = compute_result_id(article_url)
 
-    fake_provider = ScriptedDebateProvider(news_id=news_id, hallucinate=True)
-    router = LLMRouter(providers=[fake_provider])
+    transport = FakeDecisionsTransport(verdict="insufficient_data")
+    decision_service = GeminiDecisionService(api_key="test-key", transport=transport)
     search_tool = StockNewsWebSearchTool(provider=FakeWebSearchProvider(url=article_url))
 
     run = await agent_orchestrator.execute_run(
@@ -270,14 +212,13 @@ async def test_hallucinated_citation_degrades_run_to_no_trade(db_session: AsyncS
         competition_id=comp.id,
         snapshot_id=snapshot_id,
         execution_date=exec_date,
-        use_cache=False,
-        llm_router=router,
+        decision_service=decision_service,
         web_search_tool=search_tool,
         ai_paused=False,
     )
     await db_session.commit()
 
-    assert run.status == AgentRunStatus.DEGRADED.value
+    assert run.status == AgentRunStatus.COMPLETED.value
     assert run.selected_action == DecisionAction.NO_TRADE.value
     assert run.selected_symbol is None
-    assert run.candidate_decisions[0].validation_status == ValidationStatus.INVALID_EVIDENCE.value
+    assert run.candidate_decisions[0].validation_status == ValidationStatus.NO_TRADE.value

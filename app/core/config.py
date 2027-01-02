@@ -89,9 +89,8 @@ class Settings(BaseSettings):
         "nseindia.com",
     ]
 
-    # ── LLM Router & Agents (Phase 4) ────────────────────────────────────
+    # ── LLM / Gemini Decisions API & Agents ──────────────────────────────
     GEMINI_API_KEY: str = ""
-    GEMINI_MODEL: str = "gemini-2.5-flash"
     GEMINI_DECISION_MODEL: str = "gemini-decision-2"
     GEMINI_DECISION_API_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta"
     GEMINI_DECISION_TIMEOUT_SECONDS: float = 15.0
@@ -105,15 +104,7 @@ class Settings(BaseSettings):
     DECISION_MIN_NEWS_SENTIMENT_SCORE: float = 2.0
     DECISION_DEFAULT_STOP_LOSS_PCT: float = 0.03
     DECISION_DEFAULT_TARGET_PCT: float = 0.06
-    GROQ_API_KEY: str = ""
-    GROQ_MODEL: str = "llama-3.3-70b-versatile"
-    OLLAMA_BASE_URL: str = ""
-    OLLAMA_MODEL: str = "llama3.1:8b"
-    LLM_TIMEOUT_SECONDS: float = 30.0
-    MAX_LLM_CALLS_PER_RUN: int = 24
-    MAX_LLM_TOKENS_PER_RUN: int = 60000
     SCANNER_MAX_CANDIDATES: int = 6
-    LLM_CACHE_ENABLED: bool = True
 
     # ── LangSmith Observability ──────────────────────────────────────────
     LANGSMITH_TRACING: bool = False
@@ -121,13 +112,11 @@ class Settings(BaseSettings):
     LANGSMITH_PROJECT: str = "agentic-trading"
     LANGSMITH_ENDPOINT: str = "https://api.smith.langchain.com"
 
-    # ── Scheduler & Analytics (Phase 5) ──────────────────────────────────
-    SCHEDULER_ENABLED: bool = False
-    SCHEDULER_MORNING_HOUR_IST: int = 8
-    SCHEDULER_MORNING_MINUTE_IST: int = 30
-    SCHEDULER_EVENING_HOUR_IST: int = 16
-    SCHEDULER_EVENING_MINUTE_IST: int = 15
+    # ── Analytics ────────────────────────────────────────────────────────
     ANALYTICS_MIN_SAMPLE_SIZE: int = 20
+
+    # ── Cron Jobs ────────────────────────────────────────────────────────
+    CRON_SECRET: str = ""
 
     # ── Validators ───────────────────────────────────────────────────────
     @field_validator("DATABASE_URL", mode="before")

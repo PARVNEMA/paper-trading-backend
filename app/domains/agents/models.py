@@ -1,10 +1,9 @@
-"""SQLAlchemy ORM models for the agents domain (Phase 4).
+"""SQLAlchemy ORM models for the agents domain.
 
 Covers:
-- ``LLMResponseCache`` — prompt-hash keyed cache for deterministic replays (0 tokens)
-- ``AgentRun`` — top-level execution record for a daily/replay debate run
-- ``AgentCallLog`` — per-node LLM telemetry (provider, model, tokens, latency, cache hit)
-- ``AgentCandidateDecision`` — Bull/Bear/Judge outputs and citation validation per symbol
+- ``AgentRun`` — top-level execution record for a daily AI decision run
+- ``AgentCallLog`` — per-node Gemini Decisions API telemetry (provider, model, tokens, latency)
+- ``AgentCandidateDecision`` — Gemini Decisions outputs and citation validation per symbol
 """
 
 from __future__ import annotations
@@ -53,24 +52,8 @@ class ValidationStatus(StrEnum):
     SKIPPED = "SKIPPED"
 
 
-class LLMResponseCache(TimestampMixin, Base):
-    """Cached structured LLM outputs keyed by deterministic ``prompt_hash``."""
-
-    __tablename__ = "llm_response_cache"
-    __table_args__ = (Index("ix_llm_response_cache_prompt_version", "prompt_version", "schema_name"),)
-
-    prompt_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
-    provider: Mapped[str] = mapped_column(String(32), nullable=False)
-    model: Mapped[str] = mapped_column(String(80), nullable=False)
-    prompt_version: Mapped[str] = mapped_column(String(40), nullable=False)
-    schema_name: Mapped[str] = mapped_column(String(64), nullable=False)
-    response_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
-    tokens_in: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    tokens_out: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-
-
 class AgentRun(TimestampMixin, Base):
-    """Top-level record for an AI scanner + LangGraph debate run on a snapshot."""
+    """Top-level record for an AI scanner + LangGraph Gemini Decisions run on a snapshot."""
 
     __tablename__ = "agent_runs"
     __table_args__ = (

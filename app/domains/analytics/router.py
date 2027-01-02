@@ -1,4 +1,4 @@
-"""Thin FastAPI router for analytics & scheduler status (mounted at ``/api/v1/analytics``)."""
+"""Thin FastAPI router for analytics (mounted at ``/api/v1/analytics``)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from app.domains.analytics.schemas import (
     CalibrationResponse,
     CompetitionLeaderboardResponse,
     PortfolioAnalyticsResponse,
-    SchedulerStatusResponse,
 )
 from app.schemas.common import ApiResponse
 
@@ -66,14 +65,3 @@ async def get_ai_calibration(
 ) -> ApiResponse[CalibrationResponse]:
     result = await analytics_controller.get_ai_calibration(db, competition_id)
     return ApiResponse.ok(result)
-
-
-@router.get(
-    "/scheduler/status",
-    response_model=ApiResponse[SchedulerStatusResponse],
-    status_code=status.HTTP_200_OK,
-    summary="Get IST APScheduler status and configured job schedule",
-    tags=["analytics"],
-)
-async def get_scheduler_status() -> ApiResponse[SchedulerStatusResponse]:
-    return ApiResponse.ok(analytics_controller.get_scheduler_status())

@@ -22,7 +22,6 @@ from app.core.config import get_settings
 from app.core.exceptions import register_exception_handlers
 from app.core.langsmith import configure_langsmith
 from app.core.logging import setup_logging
-from app.core.scheduler import start_scheduler, stop_scheduler
 from app.db.session import check_db_connection, connect_with_retry, dispose_engine
 from app.middlewares.logging import RequestLoggingMiddleware
 from app.schemas.common import ApiResponse, HealthResponse, MessageResponse
@@ -51,12 +50,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:
         logger.warning("Could not verify database connection at startup")
 
-    start_scheduler()
-
     yield
 
     # ── Shutdown ─────────────────────────────────────────────────────
-    stop_scheduler()
     await dispose_engine()
     logger.info("Application shutdown complete")
 

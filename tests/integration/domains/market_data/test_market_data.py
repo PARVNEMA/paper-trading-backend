@@ -367,7 +367,18 @@ async def test_market_live_stock_preview_uses_weekly_and_daily_history(client: A
         assert data["period_returns"]["12m"]["change"] == "50.00"
         assert "1D=+5.00" in data["period_returns_summary"]
         assert "12M=+50.00 (+50.00%)" in data["period_returns_summary"]
-        assert len(data["candles"]) == 2
+        # Default days=30 returns week-wise candles within the last 30 days (days_ago=8).
+        assert len(data["candles"]) == 1
+
+        # Wider window (days=90) includes more weekly candles (days_ago=32 and 8).
+        resp_90 = await client.get("/api/v1/market/stocks/ETERNAL.NS/live?days=90")
+        assert resp_90.status_code == 200
+        assert len(resp_90.json()["data"]["candles"]) == 2
+
+        # Short window (days<=14) falls back to daily candles for chart granularity.
+        resp_7 = await client.get("/api/v1/market/stocks/ETERNAL.NS/live?days=7")
+        assert resp_7.status_code == 200
+        assert len(resp_7.json()["data"]["candles"]) == 2
     finally:
         market_data_controller.service.provider = original_provider
 
@@ -395,3 +406,55 @@ async def test_market_stocks_search_includes_top_100_catalog(client: AsyncClient
     assert zomato_resp.status_code == 200
     zomato_items = zomato_resp.json()["data"]
     assert any(item["symbol"] == "ETERNAL.NS" and item["company_name"] == "Eternal Limited" for item in zomato_items)
+
+
+@pytest.mark.asyncio
+async def test_market_cron_sync_auth_and_execution(
+    client: AsyncClient,
+    authenticated_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.core import config as config_module
+
+    fake_provider = FakeMarketDataProvider()
+    original_provider = market_data_controller.service.provider
+    market_data_controller.service.provider = fake_provider
+    try:
+        # Unconfigured CRON_SECRET returns 503
+        monkeypatch.setattr(config_module.get_settings(), "CRON_SECRET", "")
+        resp_unconfigured = await client.get("/api/v1/market/cron/sync?slot=morning")
+        assert resp_unconfigured.status_code == 503
+        assert resp_unconfigured.json()["error"]["code"] == "CRON_SECRET_NOT_CONFIGURED"
+
+        # Configured secret rejects missing/wrong bearer token
+        monkeypatch.setattr(config_module.get_settings(), "CRON_SECRET", "test-cron-secret")
+        resp_missing = await client.get("/api/v1/market/cron/sync?slot=morning")
+        assert resp_missing.status_code == 401
+        assert resp_missing.json()["error"]["code"] == "INVALID_CRON_SECRET"
+
+        resp_wrong = await client.get(
+            "/api/v1/market/cron/sync?slot=morning",
+            headers={"Authorization": "Bearer wrong-secret"},
+        )
+        assert resp_wrong.status_code == 401
+
+        # Seed a tracked stock so candles_sync covers tracked + benchmark + index
+        await authenticated_client.post("/api/v1/market/sync", json={"symbols": ["TCS.NS"]})
+
+        # Valid cron request refreshes all 50 NIFTY 50 quotes and syncs tracked stock candles
+        resp_ok = await client.get(
+            "/api/v1/market/cron/sync?slot=morning&lookback_days=200",
+            headers={"Authorization": "Bearer test-cron-secret"},
+        )
+        assert resp_ok.status_code == 200
+        body = resp_ok.json()
+        assert body["success"] is True
+        data = body["data"]
+        assert data["slot"] == "morning"
+        assert data["nifty50_total"] == 50
+        assert data["nifty50_refreshed"] == 50
+        assert data["nifty50_warnings"] == []
+        assert data["candles_sync"]["synced_symbols"] >= 1
+        assert fake_provider.quote_calls == 1
+    finally:
+        market_data_controller.service.provider = original_provider

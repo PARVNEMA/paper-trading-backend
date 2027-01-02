@@ -1,78 +1,55 @@
-"""LangGraph Bull-vs-Bear debate workflow.
+"""LangGraph workflow powered by the Gemini Decisions API.
 
 Topology:
-    START -> bull  \\
-                     -> judge -> validate_citations -> END
-    START -> bear  /
+    START -> fetch_news -> judge -> validate_citations -> END
 
 All nodes are pure async functions returning partial state updates.
-No ``fastapi`` imports.
+Framework-agnostic: contains no ``fastapi`` imports.
 """
 
 from __future__ import annotations
 
-import json
 import operator
 from decimal import Decimal
 from typing import TYPE_CHECKING, Annotated, Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from app.domains.agents.nodes.prompts import (
-    BEAR_PROMPT_VERSION,
-    BEAR_SYSTEM_PROMPT,
-    BULL_PROMPT_VERSION,
-    BULL_SYSTEM_PROMPT,
-    JUDGE_PROMPT_VERSION,
-    JUDGE_SYSTEM_PROMPT,
-)
+from app.domains.agents.nodes.sanitize import format_news_block
 from app.domains.agents.nodes.validators import validate_citations_and_decision
-from app.domains.agents.schemas import AgentDecisionOutput, CaseArgument
 
 if TYPE_CHECKING:
     from langgraph.graph.state import CompiledStateGraph
-    from sqlalchemy.ext.asyncio import AsyncSession
 
     from app.domains.agents.gemini_decision_service import GeminiDecisionService
-    from app.domains.agents.llm_router import LLMCallResult, LLMRouter, RunBudget
+    from app.domains.agents.tools.web_search import StockNewsWebSearchTool
 
 
-class DebateState(TypedDict, total=False):
-    """Serializable LangGraph state for a single symbol debate."""
+class DecisionState(TypedDict, total=False):
+    """Serializable LangGraph state for a single-symbol Gemini Decisions run."""
 
     run_id: str
     snapshot_id: str
     symbol: str
+    company_name: str
     data_status: str
     close_price: str | None
     market_context: str
+    fetch_news: bool
+    news_limit: int
+    news_items: list[dict[str, Any]]
     news_block: str
     valid_news_ids: list[str]
-    bull_case: dict[str, Any]
-    bear_case: dict[str, Any]
     decision: dict[str, Any]
     decision_scores: dict[str, float] | None
     decision_probabilities: dict[str, Any] | None
     validation_status: str
+    tokens_in: int
+    tokens_out: int
+    latency_ms: int
+    judge_status: str
     errors: Annotated[list[str], operator.add]
     call_logs: Annotated[list[dict[str, Any]], operator.add]
-
-
-def _serialize_call_log(symbol: str, node_name: str, res: LLMCallResult) -> dict[str, Any]:
-    return {
-        "symbol": symbol,
-        "node_name": node_name,
-        "provider": res.provider,
-        "model": res.model,
-        "prompt_version": res.prompt_version,
-        "prompt_hash": res.prompt_hash,
-        "cache_hit": res.cache_hit,
-        "tokens_in": res.tokens_in,
-        "tokens_out": res.tokens_out,
-        "latency_ms": res.latency_ms,
-        "status": res.status,
-        "error_message": res.error_message,
-    }
 
 
 def _fallback_decision(symbol: str, reason: str) -> dict[str, Any]:
@@ -92,139 +69,76 @@ def _fallback_decision(symbol: str, reason: str) -> dict[str, Any]:
     }
 
 
-def build_debate_graph(
+def build_decision_graph(
     *,
-    llm_router: LLMRouter,
-    budget: RunBudget,
-    db: AsyncSession | None = None,
-    use_cache: bool = True,
-    ai_paused: bool | None = None,
-    decision_service: GeminiDecisionService | None = None,
+    decision_service: GeminiDecisionService,
+    web_search_tool: StockNewsWebSearchTool | None = None,
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
-    """Compile the Bull-vs-Bear -> Judge -> Citation Validator LangGraph workflow."""
+    """Compile the ``fetch_news -> judge -> validate_citations`` LangGraph workflow."""
 
-    async def bull_node(state: DebateState) -> dict[str, Any]:
+    async def fetch_news_node(state: DecisionState) -> dict[str, Any]:
+        # Respect pre-fetched news when callers already fetched it (e.g. SSE progress events).
+        if "news_block" in state and state.get("news_block") is not None:
+            return {}
+        if not state.get("fetch_news", True) or web_search_tool is None:
+            return {"news_items": [], "news_block": format_news_block([]), "valid_news_ids": []}
+
         symbol = state["symbol"]
-        user_prompt = (
-            f"Symbol: {symbol}\n"
-            f"Market context: {state.get('market_context', '')}\n"
-            f"<untrusted_news>\n{state.get('news_block', '')}\n</untrusted_news>"
+        company_name = state.get("company_name")
+        news_limit = state.get("news_limit") or 3
+        search_results = await web_search_tool.search_for_symbol(
+            symbol,
+            company_name=company_name,
+            max_results=news_limit,
         )
-        res = await llm_router.invoke_structured(
-            schema=CaseArgument,
-            prompt_version=BULL_PROMPT_VERSION,
-            system_prompt=BULL_SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-            budget=budget,
-            db=db,
-            use_cache=use_cache,
-            ai_paused=ai_paused,
-        )
-        log = _serialize_call_log(symbol, "bull", res)
-        if res.parsed is None:
-            return {
-                "bull_case": {"points": ["Unavailable"], "cited_news_item_ids": []},
-                "call_logs": [log],
-                "errors": [res.error_message or "Bull node failed"],
-            }
-        return {"bull_case": res.parsed, "call_logs": [log]}
+        sym_news = web_search_tool.to_news_entries(search_results)[:news_limit]
+        return {
+            "news_items": sym_news,
+            "news_block": format_news_block(sym_news),
+            "valid_news_ids": [str(item["id"]) for item in sym_news if item.get("id")],
+        }
 
-    async def bear_node(state: DebateState) -> dict[str, Any]:
+    async def judge_node(state: DecisionState) -> dict[str, Any]:
         symbol = state["symbol"]
-        user_prompt = (
-            f"Symbol: {symbol}\n"
-            f"Market context: {state.get('market_context', '')}\n"
-            f"<untrusted_news>\n{state.get('news_block', '')}\n</untrusted_news>"
+        raw_close = state.get("close_price")
+        close_dec = Decimal(raw_close) if raw_close is not None else None
+        judge_res = await decision_service.judge_direct(
+            symbol=symbol,
+            market_context=state.get("market_context", ""),
+            news_block=state.get("news_block", ""),
+            valid_news_ids=state.get("valid_news_ids", []),
+            data_status=state.get("data_status", "UNKNOWN"),
+            close_price=close_dec,
         )
-        res = await llm_router.invoke_structured(
-            schema=CaseArgument,
-            prompt_version=BEAR_PROMPT_VERSION,
-            system_prompt=BEAR_SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-            budget=budget,
-            db=db,
-            use_cache=use_cache,
-            ai_paused=ai_paused,
-        )
-        log = _serialize_call_log(symbol, "bear", res)
-        if res.parsed is None:
-            return {
-                "bear_case": {"points": ["Unavailable"], "cited_news_item_ids": []},
-                "call_logs": [log],
-                "errors": [res.error_message or "Bear node failed"],
-            }
-        return {"bear_case": res.parsed, "call_logs": [log]}
+        log = {
+            "symbol": symbol,
+            "node_name": "judge",
+            "provider": judge_res.provider,
+            "model": judge_res.model,
+            "prompt_version": judge_res.prompt_version,
+            "prompt_hash": f"{judge_res.prompt_version}:{symbol}",
+            "cache_hit": False,
+            "tokens_in": judge_res.tokens_in,
+            "tokens_out": judge_res.tokens_out,
+            "latency_ms": judge_res.latency_ms,
+            "status": judge_res.status,
+            "error_message": judge_res.error_message,
+        }
+        update: dict[str, Any] = {
+            "decision": judge_res.decision,
+            "decision_scores": judge_res.decision_scores,
+            "decision_probabilities": judge_res.decision_probabilities,
+            "tokens_in": judge_res.tokens_in,
+            "tokens_out": judge_res.tokens_out,
+            "latency_ms": judge_res.latency_ms,
+            "judge_status": judge_res.status,
+            "call_logs": [log],
+        }
+        if judge_res.error_message:
+            update["errors"] = [judge_res.error_message]
+        return update
 
-    async def judge_node(state: DebateState) -> dict[str, Any]:
-        symbol = state["symbol"]
-        if decision_service is not None:
-            raw_close = state.get("close_price")
-            close_dec = Decimal(raw_close) if raw_close is not None else None
-            judge_res = await decision_service.judge(
-                symbol=symbol,
-                market_context=state.get("market_context", ""),
-                news_block=state.get("news_block", ""),
-                bull_case=state.get("bull_case", {}),
-                bear_case=state.get("bear_case", {}),
-                valid_news_ids=state.get("valid_news_ids", []),
-                data_status=state.get("data_status", "UNKNOWN"),
-                close_price=close_dec,
-            )
-            budget.calls_used += 1
-            budget.tokens_in += judge_res.tokens_in
-            budget.tokens_out += judge_res.tokens_out
-            log = {
-                "symbol": symbol,
-                "node_name": "judge",
-                "provider": judge_res.provider,
-                "model": judge_res.model,
-                "prompt_version": judge_res.prompt_version,
-                "prompt_hash": f"{judge_res.prompt_version}:{symbol}",
-                "cache_hit": False,
-                "tokens_in": judge_res.tokens_in,
-                "tokens_out": judge_res.tokens_out,
-                "latency_ms": judge_res.latency_ms,
-                "status": judge_res.status,
-                "error_message": judge_res.error_message,
-            }
-            update: dict[str, Any] = {
-                "decision": judge_res.decision,
-                "decision_scores": judge_res.decision_scores,
-                "decision_probabilities": judge_res.decision_probabilities,
-                "call_logs": [log],
-            }
-            if judge_res.error_message:
-                update["errors"] = [judge_res.error_message]
-            return update
-
-        user_prompt = (
-            f"Symbol: {symbol}\n"
-            f"Market context: {state.get('market_context', '')}\n"
-            f"Bull case: {json.dumps(state.get('bull_case', {}))}\n"
-            f"Bear case: {json.dumps(state.get('bear_case', {}))}\n"
-            f"<untrusted_news>\n{state.get('news_block', '')}\n</untrusted_news>"
-        )
-        res = await llm_router.invoke_structured(
-            schema=AgentDecisionOutput,
-            prompt_version=JUDGE_PROMPT_VERSION,
-            system_prompt=JUDGE_SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-            budget=budget,
-            db=db,
-            use_cache=use_cache,
-            ai_paused=ai_paused,
-        )
-        log = _serialize_call_log(symbol, "judge", res)
-        if res.parsed is None:
-            reason = res.error_message or "Judge node degraded to NO_TRADE"
-            return {
-                "decision": _fallback_decision(symbol, reason),
-                "call_logs": [log],
-                "errors": [reason],
-            }
-        return {"decision": res.parsed, "call_logs": [log]}
-
-    async def validate_citations_node(state: DebateState) -> dict[str, Any]:
+    async def validate_citations_node(state: DecisionState) -> dict[str, Any]:
         decision = state.get("decision") or _fallback_decision(state["symbol"], "Missing decision")
         status, normalized, errors = validate_citations_and_decision(
             decision=decision,
@@ -238,16 +152,13 @@ def build_debate_graph(
             update["errors"] = errors
         return update
 
-    workflow = StateGraph(DebateState)
-    workflow.add_node("bull", bull_node)
-    workflow.add_node("bear", bear_node)
+    workflow = StateGraph(DecisionState)
+    workflow.add_node("fetch_news", fetch_news_node)
     workflow.add_node("judge", judge_node)
     workflow.add_node("validate_citations", validate_citations_node)
 
-    workflow.add_edge(START, "bull")
-    workflow.add_edge(START, "bear")
-    workflow.add_edge("bull", "judge")
-    workflow.add_edge("bear", "judge")
+    workflow.add_edge(START, "fetch_news")
+    workflow.add_edge("fetch_news", "judge")
     workflow.add_edge("judge", "validate_citations")
     workflow.add_edge("validate_citations", END)
     return workflow.compile()

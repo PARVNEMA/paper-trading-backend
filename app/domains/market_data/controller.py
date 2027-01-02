@@ -15,6 +15,7 @@ from app.domains.market_data.schemas import (
     MarketCalendarDayResponse,
     MarketCandleListResponse,
     MarketCandleResponse,
+    MarketCronSyncResponse,
     MarketStatusResponse,
     MarketSyncRequest,
     MarketSyncResponse,
@@ -239,6 +240,32 @@ class MarketDataController:
         )
         await db.commit()
         return result
+
+    async def run_scheduled_sync(
+        self,
+        db: AsyncSession,
+        *,
+        slot: str = "scheduled",
+        lookback_days: int = 10,
+    ) -> MarketCronSyncResponse:
+        """Refresh NIFTY 50 cached quotes and sync daily candles for all tracked stocks."""
+        nifty50 = await self.service.get_nifty50_overview(
+            db,
+            include_prices=True,
+            refresh=True,
+        )
+        candles_sync = await self.service.sync_daily_candles(
+            db,
+            lookback_days=lookback_days,
+        )
+        await db.commit()
+        return MarketCronSyncResponse(
+            slot=slot,
+            nifty50_total=nifty50.total,
+            nifty50_refreshed=sum(1 for item in nifty50.items if item.price is not None),
+            nifty50_warnings=list(nifty50.warnings),
+            candles_sync=candles_sync,
+        )
 
 
 market_data_controller = MarketDataController()

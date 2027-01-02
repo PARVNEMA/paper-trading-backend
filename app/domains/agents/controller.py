@@ -23,13 +23,11 @@ if TYPE_CHECKING:
         AgentRunDetailResponse,
         AgentRunRequest,
         AgentRunResponse,
-        BlindDecisionRevealResponse,
-        SealedDecisionStatusResponse,
     )
 
 
 class AgentController:
-    """Owns the single ``db.commit()`` boundary for agent run and reveal operations."""
+    """Owns the single ``db.commit()`` boundary for agent run operations."""
 
     async def trigger_run(
         self,
@@ -43,7 +41,6 @@ class AgentController:
             snapshot_id=payload.snapshot_id,
             execution_date=payload.execution_date,
             max_candidates=payload.max_candidates,
-            use_cache=payload.use_cache,
             dry_run=payload.dry_run,
         )
         await db.commit()
@@ -75,51 +72,19 @@ class AgentController:
             raise AgentRunNotFoundException(str(run_id))
         return await agent_orchestrator.get_run_detail(db, run=run)
 
-    async def get_sealed_status(
-        self,
-        db: AsyncSession,
-        *,
-        competition_id: UUID,
-        execution_date: date,
-    ) -> SealedDecisionStatusResponse:
-        return await agent_orchestrator.get_sealed_status(
-            db,
-            competition_id=competition_id,
-            execution_date=execution_date,
-        )
-
-    async def get_blind_decision(
-        self,
-        db: AsyncSession,
-        *,
-        competition_id: UUID,
-        execution_date: date,
-    ) -> BlindDecisionRevealResponse:
-        result = await agent_orchestrator.get_blind_decision(
-            db,
-            competition_id=competition_id,
-            execution_date=execution_date,
-        )
-        await db.commit()
-        return result
-
     async def evaluate_symbol(
         self,
         db: AsyncSession,
         *,
         payload: AgentEvaluateRequest,
     ) -> AgentEvaluateResponse:
-        result = await agent_orchestrator.evaluate_symbol(
-            db,
+        del db
+        return await agent_orchestrator.evaluate_symbol(
             symbol=payload.symbol,
             trade_date=payload.trade_date,
             candle_limit=payload.candle_limit,
             fetch_news=payload.fetch_news,
-            use_cache=payload.use_cache,
         )
-        if payload.use_cache:
-            await db.commit()
-        return result
 
     async def test_news_search(
         self,

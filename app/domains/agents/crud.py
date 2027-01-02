@@ -11,17 +11,15 @@ from app.domains.agents.models import (
     AgentCandidateDecision,
     AgentRun,
 )
-from app.domains.trading.models import PortfolioOwnerType, TradingDecision
 
 if TYPE_CHECKING:
-    from datetime import date
     from uuid import UUID
 
     from sqlalchemy.ext.asyncio import AsyncSession
 
 
 class CRUDAgentRun:
-    """Repository for ``AgentRun``, call logs, candidate debates, and blind-mode lookups."""
+    """Repository for ``AgentRun``, call logs, and candidate decisions."""
 
     async def get(self, db: AsyncSession, run_id: UUID) -> AgentRun | None:
         return await db.get(AgentRun, run_id)
@@ -63,27 +61,6 @@ class CRUDAgentRun:
             .order_by(AgentCandidateDecision.scanner_score.desc(), AgentCandidateDecision.symbol.asc())
         )
         return list((await db.execute(stmt)).scalars().all())
-
-    async def get_latest_decision_for_owner(
-        self,
-        db: AsyncSession,
-        *,
-        competition_id: UUID,
-        execution_date: date,
-        owner_type: PortfolioOwnerType,
-    ) -> TradingDecision | None:
-        stmt = (
-            select(TradingDecision)
-            .where(
-                TradingDecision.competition_id == competition_id,
-                TradingDecision.execution_date == execution_date,
-                TradingDecision.owner_type == owner_type.value,
-            )
-            .order_by(TradingDecision.created_at.desc())
-            .limit(1)
-        )
-        result = await db.execute(stmt)
-        return result.scalars().first()
 
 
 agent_run_crud = CRUDAgentRun()

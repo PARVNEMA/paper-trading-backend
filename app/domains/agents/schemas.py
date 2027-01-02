@@ -12,23 +12,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 AgentAction = Literal["BUY", "SELL", "HOLD", "NO_TRADE"]
 
 
-class CaseArgument(BaseModel):
-    """Structured Bull or Bear thesis emitted by a debate node."""
-
-    points: list[str] = Field(
-        ...,
-        min_length=1,
-        max_length=5,
-        description="Concise evidence-backed argument points grounded in the frozen snapshot.",
-    )
-    cited_news_item_ids: list[str] = Field(
-        default_factory=list,
-        description="UUID strings of snapshot news items cited; never invent IDs.",
-    )
-
-
 class AgentDecisionOutput(BaseModel):
-    """Strict structured decision emitted by the Judge node."""
+    """Strict structured decision schema."""
 
     symbol: str = Field(..., description="NSE ticker symbol being evaluated, e.g. TCS.NS.")
     action: AgentAction = Field(..., description="Proposed action; use NO_TRADE when evidence is weak or conflicting.")
@@ -92,13 +77,12 @@ class ScannerCandidate(BaseModel):
 
 
 class AgentRunRequest(BaseModel):
-    """Payload to trigger an AI scanner + LangGraph debate run on a frozen snapshot."""
+    """Payload to trigger an AI scanner + LangGraph Gemini Decisions run on a frozen snapshot."""
 
     competition_id: UUID
     snapshot_id: UUID
     execution_date: date
     max_candidates: int | None = Field(default=None, ge=1, le=12)
-    use_cache: bool = True
     dry_run: bool = False
 
 
@@ -175,46 +159,6 @@ class AgentRunDetailResponse(AgentRunResponse):
     call_logs: list[AgentCallLogResponse] = Field(default_factory=list)
 
 
-class SealedDecisionStatusResponse(BaseModel):
-    """Safe blind-mode status without leaking the AI's sealed choice."""
-
-    competition_id: UUID
-    execution_date: date
-    blind_mode_enabled: bool
-    ai_decided: bool
-    human_submitted: bool
-    sealed: bool
-    message: str
-
-
-class RevealedDecisionItem(BaseModel):
-    """Revealed AI decision payload returned once blind mode allows disclosure."""
-
-    id: UUID
-    symbol: str | None = None
-    action: str
-    status: str
-    confidence: Decimal | None = None
-    thesis: str | None = None
-    stop_loss: Decimal | None = None
-    target_price: Decimal | None = None
-    market_snapshot_id: UUID | None = None
-    metadata_json: dict[str, Any] = Field(default_factory=dict)
-
-
-class BlindDecisionRevealResponse(BaseModel):
-    """Response for AI decision lookup respecting blind-mode sealing."""
-
-    competition_id: UUID
-    execution_date: date
-    blind_mode_enabled: bool
-    ai_decided: bool
-    human_submitted: bool
-    sealed: bool
-    decision: RevealedDecisionItem | None = None
-    message: str
-
-
 class AgentEvaluateRequest(BaseModel):
     """Stateless single-symbol AI evaluation request (for direct testing)."""
 
@@ -232,10 +176,6 @@ class AgentEvaluateRequest(BaseModel):
     fetch_news: bool = Field(
         default=True,
         description="When true, fetches live stock news via the web search tool.",
-    )
-    use_cache: bool = Field(
-        default=False,
-        description="When true, reads/writes llm_response_cache; default false keeps the call zero-write.",
     )
 
 
@@ -257,7 +197,7 @@ class AgentEvaluateCallLog(BaseModel):
 
 
 class AgentEvaluateResponse(BaseModel):
-    """Stateless Bull/Bear debate + Judge evaluation result for a single symbol."""
+    """Stateless Gemini Decisions API LangGraph evaluation result for a single symbol."""
 
     symbol: str
     trade_date: date

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hmac
 from datetime import date
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Header, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
+from app.core.exceptions import AppException, UnauthorizedException
 from app.db.session import get_db
 from app.dependencies.auth import get_current_active_user
 from app.domains.market_data.controller import market_data_controller
@@ -17,6 +20,7 @@ from app.domains.market_data.schemas import (
     LiveStockPreviewResponse,
     MarketCalendarDayResponse,
     MarketCandleListResponse,
+    MarketCronSyncResponse,
     MarketStatusResponse,
     MarketSyncRequest,
     MarketSyncResponse,
@@ -238,6 +242,22 @@ async def seed_universe(
     return ApiResponse.ok(data, message="Universe seeded")
 
 
+def verify_cron_secret(authorization: Annotated[str | None, Header()] = None) -> None:
+    """Validate ``Authorization: Bearer <CRON_SECRET>`` for scheduled cron triggers."""
+    secret = get_settings().CRON_SECRET.strip()
+    if not secret:
+        raise AppException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="CRON_SECRET is not configured",
+            error_code="CRON_SECRET_NOT_CONFIGURED",
+        )
+    if not authorization or not authorization.startswith("Bearer "):
+        raise UnauthorizedException(detail="Missing cron bearer token", error_code="INVALID_CRON_SECRET")
+    provided = authorization[len("Bearer ") :].strip()
+    if not hmac.compare_digest(provided, secret):
+        raise UnauthorizedException(detail="Invalid cron bearer token", error_code="INVALID_CRON_SECRET")
+
+
 @router.post(
     "/sync",
     response_model=ApiResponse[MarketSyncResponse],
@@ -252,3 +272,24 @@ async def sync_market_data(
     """Trigger a market data sync via the configured provider."""
     data = await market_data_controller.sync_market_data(db, payload=payload)
     return ApiResponse.ok(data, message="Market data synced")
+
+
+@router.get(
+    "/cron/sync",
+    response_model=ApiResponse[MarketCronSyncResponse],
+    status_code=status.HTTP_200_OK,
+    summary="Scheduled cron endpoint to refresh NIFTY 50 quotes and tracked stock candles",
+)
+async def cron_sync_market_data(
+    db: DbSessionDep,
+    _cron_auth: Annotated[None, Depends(verify_cron_secret)],
+    slot: Annotated[str, Query(max_length=32)] = "scheduled",
+    lookback_days: Annotated[int, Query(ge=1, le=365)] = 10,
+) -> ApiResponse[MarketCronSyncResponse]:
+    """Refresh all NIFTY 50 cached quotes and sync daily candles for all tracked stocks."""
+    data = await market_data_controller.run_scheduled_sync(
+        db,
+        slot=slot,
+        lookback_days=lookback_days,
+    )
+    return ApiResponse.ok(data, message=f"Scheduled market sync ({slot}) completed")
